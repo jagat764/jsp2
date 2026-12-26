@@ -15,7 +15,7 @@ Device inventory · SMS logs · relay gateways · proxy links — all live, all 
 [![max 100 DBs](https://img.shields.io/badge/databases-up%20to%20100-10b981?style=for-the-badge&labelColor=020617)](#-linking-your-own-databases)
 [![MIT](https://img.shields.io/badge/license-MIT-f59e0b?style=for-the-badge&labelColor=020617)](LICENSE)
 
-[**Live panel**](https://noob-jsk-panel.vercel.app) · [**CDN mirror**](https://cdn.statically.io/gh/jagat764/jsp2/main/index.html) · [**Report an issue**](https://github.com/jagat764/jsp2/issues)
+[**Live panel**](https://noob-jsk-panel.vercel.app) · [**Report an issue**](https://github.com/jagat764/jsp2/issues)
 
 </div>
 
@@ -45,7 +45,7 @@ python3 -m http.server 8080     # or: npm start
 
 Then hit **＋ ADD DB** in the header and paste your database URL. That's it — there is nothing to configure, build or install.
 
-> Prefer a hosted copy? Open the [live panel](https://noob-jsk-panel.vercel.app) or the [CDN mirror](https://cdn.statically.io/gh/jagat764/jsp2/main/index.html).
+> Prefer a hosted copy? Open the [live panel](https://noob-jsk-panel.vercel.app).
 
 ---
 
@@ -121,19 +121,6 @@ Everything lives at the top of `app.js` / `config.js`:
 | `MAX_RENDERED_MESSAGES` | `300` | hard cap on rendered message cards |
 | `UI_REFRESH_DEBOUNCE_MS` | `150` | debounce window for full DOM rebuilds |
 | `SELECTION_FLUSH_DELAY_MS` | `120` | grace period after the finger is lifted |
-
----
-
-## ☁️ Deployment
-
-| Target | URL | Notes |
-| --- | --- | --- |
-| **Vercel** 🚀 | <https://noob-jsk-panel.vercel.app> | production domain, project `jsp2-panel`, branch `main`, auto-deploys on every push/merge |
-| **statically.io** | <https://cdn.statically.io/gh/jagat764/jsp2/main/index.html> | mirror served straight from `main` |
-| **jsDelivr** | <https://cdn.jsdelivr.net/gh/jagat764/jsp2@main/index.html> | second CDN mirror |
-| **GitHub Pages** | — | optional: **Settings → Pages → Deploy from a branch → `main` → `/`** (`.nojekyll` is already committed) |
-
-Every push or merge to `main` redeploys <https://noob-jsk-panel.vercel.app> automatically. The Vercel build is a **copy-only** `npm run build` (`dist/`): nothing is bundled or transpiled, so what is served is exactly the source in this repo. `vercel.json` adds clean URLs, correct MIME types for `config.js` / `schema.js` / `app.js` / `style.css`, and nosniff / frame-deny / no-referrer / permissions headers.
 
 ---
 
