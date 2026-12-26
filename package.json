@@ -1,0 +1,11 @@
+{
+  "name": "matrix-command-panel",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Matrix Command — Firebase Database Manager (static panel, no bundler)",
+  "type": "module",
+  "scripts": {
+    "start": "python3 -m http.server 8080",
+    "build": "mkdir -p dist && cp index.html style.css app.js config.js schema.js dist/ && cp README.md LICENSE dist/ 2>/dev/null || true"
+  }
+}
