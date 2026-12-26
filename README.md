@@ -150,24 +150,40 @@ export const dbSchemas = {
 
 ---
 
-## Deploying to Vercel
+## Deployment (Vercel)
 
-The repository is a static site: **Framework preset: Other**, empty build command, empty output directory.
+The panel is live on Vercel:
 
-**Option A — Git (recommended).** Import the repository in Vercel and deploy; `vercel.json` already sets clean URLs, MIME types and security headers. Every push then redeploys automatically.
+| | |
+| --- | --- |
+| **Production URL** | <https://noob-jsk-panel-jagat-singhs-projects-aa59de64.vercel.app> |
+| **Project** | `jsp2-panel` (id `prj_U1eNiTPJzhvhhnW14EKdddoLLZCl`) |
+| **Repository** | `jagat764/jsp2` → production branch `main` |
+| **Framework preset** | Vite preset, but the build is just a copy step (no bundling) |
+| **Build command** | `npm run build` → `mkdir -p dist && cp index.html style.css app.js config.js schema.js dist/` |
+| **Output directory** | `dist` |
 
-**Option B — CLI / API.** From the project root:
+`package.json` contains the copy-only build script; nothing is bundled or transpiled, so what Vercel serves is the exact source.
 
-```bash
-vercel link
-vercel deploy --prod
-```
+### How deploys work
 
-Notes:
+- `vercel.json` adds clean URLs plus MIME and security headers (`application/javascript` for `app.js`, `schema.js`, `config.js`).
+- Any push to `main` deploys production once the repo is connected in the Vercel dashboard.
+- Manual deploy from this branch:
 
-- `vercel.json` forces `application/javascript` for `config.js`, `schema.js` and `app.js` so ES modules load on every host.
-- No environment variables are required — database URLs live in `config.js`.
-- Firebase modules, Tailwind and Material Icons are loaded from CDNs, so browsers need network access.
+  ```bash
+  vercel link          # once
+  vercel deploy --prod
+  ```
+
+### Deployment protection
+
+This project inherits the team's **Vercel Authentication** protection (`all_except_custom_domains`), so the `*.vercel.app` URL asks for a Vercel login even in production. To make the panel publicly reachable:
+
+1. Vercel → project → **Settings → Deployment Protection** → disable **Vercel Authentication**, **or**
+2. attach a custom domain (custom domains are excluded from the protection rule).
+
+No environment variables are required — database URLs live in `config.js`.
 
 ---
 
