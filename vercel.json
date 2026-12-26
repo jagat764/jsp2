@@ -1,9 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
-  "buildCommand": "mkdir -p dist && cp index.html style.css app.js config.js schema.js dist/ && cp README.md LICENSE dist/ 2>/dev/null || true",
-  "outputDirectory": "dist",
-  "installCommand": "",
   "cleanUrls": true,
   "trailingSlash": false,
   "headers": [
