@@ -15,7 +15,7 @@ Device inventory · SMS logs · relay gateways · proxy links — all live, all 
 [![max 100 DBs](https://img.shields.io/badge/databases-up%20to%20100-10b981?style=for-the-badge&labelColor=020617)](#-linking-your-own-databases)
 [![MIT](https://img.shields.io/badge/license-MIT-f59e0b?style=for-the-badge&labelColor=020617)](LICENSE)
 
-[**Live panel**](https://noob-jsk-panel-jagat-singhs-projects-aa59de64.vercel.app) · [**Login-free mirror**](https://cdn.statically.io/gh/jagat764/jsp2/arena/5d63cb72-jsp2/index.html) · [**Report an issue**](https://github.com/jagat764/jsp2/issues)
+[**Live panel**](https://noob-jsk-panel.vercel.app) · [**CDN mirror**](https://cdn.statically.io/gh/jagat764/jsp2/main/index.html) · [**Report an issue**](https://github.com/jagat764/jsp2/issues)
 
 </div>
 
@@ -45,7 +45,7 @@ python3 -m http.server 8080     # or: npm start
 
 Then hit **＋ ADD DB** in the header and paste your database URL. That's it — there is nothing to configure, build or install.
 
-> Prefer a hosted copy? Open the [live panel](https://noob-jsk-panel-jagat-singhs-projects-aa59de64.vercel.app) or the [login-free CDN mirror](https://cdn.statically.io/gh/jagat764/jsp2/arena/5d63cb72-jsp2/index.html).
+> Prefer a hosted copy? Open the [live panel](https://noob-jsk-panel.vercel.app) or the [CDN mirror](https://cdn.statically.io/gh/jagat764/jsp2/main/index.html).
 
 ---
 
@@ -128,12 +128,12 @@ Everything lives at the top of `app.js` / `config.js`:
 
 | Target | URL | Notes |
 | --- | --- | --- |
-| **Vercel** | <https://noob-jsk-panel-jagat-singhs-projects-aa59de64.vercel.app> | project `jsp2-panel`, production branch `main`; behind team *Vercel Authentication* — disable it under **Settings → Deployment Protection** to go public |
-| **statically.io** | <https://cdn.statically.io/gh/jagat764/jsp2/arena/5d63cb72-jsp2/index.html> | login-free mirror served straight from the repo |
-| **jsDelivr** | <https://cdn.jsdelivr.net/gh/jagat764/jsp2@arena/5d63cb72-jsp2/index.html> | second CDN mirror |
-| **GitHub Pages** | — | **Settings → Pages → Deploy from a branch → `main` → `/`** (`.nojekyll` is already committed) |
+| **Vercel** 🚀 | <https://noob-jsk-panel.vercel.app> | production domain, project `jsp2-panel`, branch `main`, auto-deploys on every push/merge |
+| **statically.io** | <https://cdn.statically.io/gh/jagat764/jsp2/main/index.html> | mirror served straight from `main` |
+| **jsDelivr** | <https://cdn.jsdelivr.net/gh/jagat764/jsp2@main/index.html> | second CDN mirror |
+| **GitHub Pages** | — | optional: **Settings → Pages → Deploy from a branch → `main` → `/`** (`.nojekyll` is already committed) |
 
-The Vercel build is a **copy-only** `npm run build` (`dist/`): nothing is bundled or transpiled, so what is served is exactly the source in this repo. `vercel.json` adds clean URLs, correct MIME types for `config.js` / `schema.js` / `app.js` / `style.css`, and nosniff / frame-deny / no-referrer / permissions headers.
+Every push or merge to `main` redeploys <https://noob-jsk-panel.vercel.app> automatically. The Vercel build is a **copy-only** `npm run build` (`dist/`): nothing is bundled or transpiled, so what is served is exactly the source in this repo. `vercel.json` adds clean URLs, correct MIME types for `config.js` / `schema.js` / `app.js` / `style.css`, and nosniff / frame-deny / no-referrer / permissions headers.
 
 ---
 
@@ -183,4 +183,4 @@ Built on the shoulders of [Firebase Realtime Database](https://firebase.google.c
 
 ## 📄 License
 
-[MIT](LICENSE) © 2026 Noob_JSK (Jagat Singh)
+[MIT](LICENSE) © 2026 Noob_JSK
