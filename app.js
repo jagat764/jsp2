@@ -5,7 +5,14 @@ import {
     getConnection,
     dbConnections,
     addDatabaseUrls,
-    removeConnection
+    removeConnection,
+    parseDatabaseUrls,
+    probeDatabaseUrls,
+    readCachedLayout,
+    writeCachedLayout,
+    forgetCachedLayout,
+    pruneLayoutCache,
+    PROBE_TIMEOUT_MS
 } from "./config.js";
 import { ref, onValue, off, set, query, limitToLast } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-database.js";
 import {
@@ -21,8 +28,12 @@ import {
 // ════════════════════════════════════
 // ─── TUNING CONSTANTS ───
 // ════════════════════════════════════
-const INIT_CONCURRENCY = 5;              // databases initialised in parallel (bounded pool)
+const INIT_CONCURRENCY = 5;              // databases initialised in parallel (small lists)
+const INIT_CONCURRENCY_MAX = 24;         // ceiling for big lists — scales with queue length
+const LARGE_POOL_THRESHOLD = 40;         // above this a list counts as "large"
 const UI_REFRESH_DEBOUNCE_MS = 150;      // debounce window for full DOM rebuilds
+const UI_REFRESH_DEBOUNCE_LARGE_MS = 600; // longer coalescing while 40+ databases are loading
+const SCAN_STRIP_MIN_DB = 12;            // show the "still scanning" strip above this many databases
 const SMS_PAGE_SIZE = 200;               // limitToLast() window for lazy SMS loads
 const MAX_CACHED_SMS_DEVICES = 3;        // LRU cap for per-device SMS caches
 const MAX_RENDERED_MESSAGES = 300;       // hard cap on rendered message cards
@@ -46,7 +57,9 @@ let smsQuickFilter = 'all';             // 'all' | 'otp' | 'bank' | 'today'
 let activeSms = { key: null, dbName: null, devId: null, path: null, target: null };
 const smsCache = new Map();             // composite key -> { dbName, devId, entries, path, updatedAt }
 const smsState = {};                    // composite key -> { status, path, error, usedFallback }
-const loadedDbs = new Set();
+const loadedDbs = new Set();            // databases that delivered a clients snapshot
+const settledDbs = new Set();           // databases whose first answer arrived (data, error or timeout)
+const layoutRevalidated = new Set();    // databases allowed one stale-cache re-detection
 
 // Schema layer: every database is probed once and its real node paths are cached.
 const dbLayout = {};                    // dbName -> resolved layout (clients/sms/bot_users/pins)
@@ -294,6 +307,16 @@ function performUiRefresh() {
     renderActiveTabContent();
 }
 
+// While a large list is still streaming in, rebuilding the whole DOM on every
+// single snapshot starves the browser — so the window widens until the sweep
+// finishes. Small lists keep the snappy 150 ms cadence.
+function uiRefreshDelay() {
+    const stillLoading = scannedCount() < DB_NAMES.length;
+    return DB_NAMES.length >= LARGE_POOL_THRESHOLD && stillLoading
+        ? UI_REFRESH_DEBOUNCE_LARGE_MS
+        : UI_REFRESH_DEBOUNCE_MS;
+}
+
 function scheduleUiRefresh() {
     if (isTextInteractionActive()) {
         pendingRefresh = true;
@@ -308,7 +331,7 @@ function scheduleUiRefresh() {
         }
         pendingRefresh = false;
         performUiRefresh();
-    }, UI_REFRESH_DEBOUNCE_MS);
+    }, uiRefreshDelay());
 }
 
 function flushPendingRefresh() {
@@ -393,6 +416,59 @@ function describeFirebaseError(error) {
     return `${code}${error.message || 'Request failed (permissions or network)'}`;
 }
 
+// Paths that decide whether a re-detected layout needs the listeners re-attached.
+function layoutSignature(layout) {
+    if (!layout) return '';
+    return [layout.base, layout.clientsPath, layout.smsPath, layout.botUsersPath, layout.pinsPath, layout.simPath]
+        .map(value => value || '')
+        .join('|');
+}
+
+function applyLayout(dbName, layout) {
+    dbLayout[dbName] = layout;
+    if (!layout.clientsPath && Array.isArray(layout.smsDeviceKeys) && layout.smsDeviceKeys.length > 0) {
+        smsOnlyDevices[dbName] = layout.smsDeviceKeys.slice(-SMS_PAGE_SIZE);
+    }
+    return layout;
+}
+
+// off() every listener of one database, keeping its resolved layout in place.
+function detachDbListeners(dbName) {
+    const handles = dbListenerHandles.get(dbName) || [];
+    handles.forEach(unsub => {
+        try { unsub(); } catch (error) { console.warn(`[${dbName}] listener teardown failed:`, error); }
+    });
+    dbListenerHandles.delete(dbName);
+}
+
+// A cached layout can go stale (the remote schema changed). When it yields no
+// devices at all, re-detect once and re-attach only if the paths really changed.
+function revalidateCachedLayout(dbName) {
+    if (layoutRevalidated.has(dbName)) return;
+    layoutRevalidated.add(dbName);
+    const databaseUrl = databaseUrlFor(dbName);
+    console.info(`[schema] ${dbName}: cached layout returned no devices — re-detecting`);
+
+    Promise.resolve()
+        .then(() => detectDatabaseLayout({
+            databaseUrl,
+            db: databases[dbName],
+            hint: (dbSchemas && dbSchemas[dbName]) || null
+        }))
+        .then(fresh => {
+            if (!fresh || !databases[dbName]) return;
+            writeCachedLayout(databaseUrl, fresh);
+            if (layoutSignature(dbLayout[dbName]) === layoutSignature(fresh)) return;
+            console.info(`[schema] ${dbName}: corrected to ${describeLayout(fresh)} (${fresh.source})`);
+            applyLayout(dbName, fresh);
+            detachDbListeners(dbName);
+            attachDatabaseListeners(dbName).catch(() => {});
+        })
+        .catch(error => {
+            console.warn(`[${dbName}] layout re-check failed:`, error && error.message ? error.message : error);
+        });
+}
+
 async function attachDatabaseListeners(dbName) {
     if (dbListenerHandles.has(dbName)) return;     // already streaming
     if (!databases[dbName]) return;                // unlinked while queued
@@ -404,23 +480,34 @@ async function attachDatabaseListeners(dbName) {
 
     // Touching `databases[dbName]` is what lazily creates the Firebase app.
     const db = databases[dbName];
+    const databaseUrl = databaseUrlFor(dbName);
 
-    // Resolve this database's real layout (All_User/Info, user_data, /clients, …).
-    let layout = null;
-    try {
-        layout = await detectDatabaseLayout({
-            databaseUrl: databaseUrlFor(dbName),
-            db,
-            hint: (dbSchemas && dbSchemas[dbName]) || null
-        });
-    } catch (error) {
-        console.warn(`[${dbName}] schema detection failed:`, error && error.message ? error.message : error);
-    }
+    // ── FAST PATH ──
+    // The layout resolved on an earlier visit is reused (12h), so the first
+    // snapshot arrives after one round-trip instead of after a discovery sweep.
+    // On a 1800-URL list that is the difference between "instant" and "minutes".
+    let layout = readCachedLayout(databaseUrl);
+    let fromCache = false;
+
     if (layout) {
-        dbLayout[dbName] = layout;
-        console.info(`[schema] ${dbName}: ${describeLayout(layout)} (${layout.source})`);
-        if (!layout.clientsPath && Array.isArray(layout.smsDeviceKeys) && layout.smsDeviceKeys.length > 0) {
-            smsOnlyDevices[dbName] = layout.smsDeviceKeys.slice(-SMS_PAGE_SIZE);
+        fromCache = true;
+        applyLayout(dbName, layout);
+        console.info(`[schema] ${dbName}: ${describeLayout(layout)} (cache)`);
+    } else {
+        // Resolve this database's real layout (All_User/Info, user_data, /clients, …).
+        try {
+            layout = await detectDatabaseLayout({
+                databaseUrl,
+                db,
+                hint: (dbSchemas && dbSchemas[dbName]) || null
+            });
+        } catch (error) {
+            console.warn(`[${dbName}] schema detection failed:`, error && error.message ? error.message : error);
+        }
+        if (layout) {
+            applyLayout(dbName, layout);
+            writeCachedLayout(databaseUrl, layout);
+            console.info(`[schema] ${dbName}: ${describeLayout(layout)} (${layout.source})`);
         }
     }
 
@@ -433,7 +520,15 @@ async function attachDatabaseListeners(dbName) {
             if (timer) clearTimeout(timer);
             resolve();
         };
-        timer = setTimeout(finish, INIT_TIMEOUT_MS);
+        // Terminal state for this database: record progress, repaint, resolve.
+        const settle = () => {
+            if (settledDbs.has(dbName)) { finish(); return; }
+            settledDbs.add(dbName);
+            updateMetricsOnly();
+            scheduleUiRefresh();
+            finish();
+        };
+        timer = setTimeout(settle, INIT_TIMEOUT_MS);
 
         // The database may have been unlinked while schema detection was in
         // flight — never attach listeners for a connection that is gone.
@@ -449,21 +544,28 @@ async function attachDatabaseListeners(dbName) {
         const clientsPath = clientsNodePath(dbName);
         if (layout && layout.clientsPath) {
             track(onValue(ref(db, `/${clientsPath}`), snapshot => {
-                clientsData[dbName] = snapshot.val() || {};
+                // This database is live on screen the moment this snapshot lands —
+                // the other URLs still in the queue never hold it back.
+                const value = snapshot.val() || {};
+                clientsData[dbName] = value;
                 isClientsLoaded = true;
                 loadedDbs.add(dbName);
+                settle();
+                // A later snapshot (or a re-attach after a stale-layout repair) must
+                // still repaint — `settle()` short-circuits once progress is recorded.
                 updateMetricsOnly();
                 scheduleUiRefresh();
-                finish();
+                if (fromCache && countEntries(value) === 0) revalidateCachedLayout(dbName);
             }, error => {
                 softError(clientsPath)(error);
-                finish();
+                settle();
+                if (fromCache) revalidateCachedLayout(dbName);
             }));
         } else {
             // No clients node anywhere — the SMS root seeds the device list.
             isClientsLoaded = true;
             loadedDbs.add(dbName);
-            finish();
+            settle();
         }
 
         // SimINFO / simDetails sidecar next to info-style roots.
@@ -496,7 +598,14 @@ async function initDatabasePool(names = DB_NAMES) {
         scheduleUiRefresh();
         return;
     }
-    const workerCount = Math.max(1, Math.min(INIT_CONCURRENCY, queue.length));
+
+    // Big lists get more workers: 1800 URLs drained five at a time would take a
+    // lifetime. Small lists keep the gentle default so a phone is not flooded.
+    const workerCount = Math.max(1, Math.min(
+        INIT_CONCURRENCY_MAX,
+        Math.max(INIT_CONCURRENCY, Math.ceil(queue.length / 25)),
+        queue.length
+    ));
 
     const worker = async () => {
         while (queue.length > 0) {
@@ -505,23 +614,39 @@ async function initDatabasePool(names = DB_NAMES) {
                 await attachDatabaseListeners(dbName);
             } catch (error) {
                 console.warn(`[${dbName}] init failed:`, describeFirebaseError(error));
+                settledDbs.add(dbName);
             }
         }
     };
 
+    updateMetricsOnly();
     await Promise.all(Array.from({ length: workerCount }, worker));
+    updateMetricsOnly();
     scheduleUiRefresh();
 }
 
 // ─── METRICS ───
+// How many linked databases have answered their first query yet — the progress
+// counter behind the status pill and the "still scanning" strip.
+function scannedCount() {
+    let count = 0;
+    DB_NAMES.forEach(name => { if (settledDbs.has(name)) count += 1; });
+    return count;
+}
+
 function updateMetricsOnly() {
+    const total = DB_NAMES.length;
+    const scanned = scannedCount();
     if (connectionUiStatus) {
-        if (DB_NAMES.length === 0) {
+        if (total === 0) {
             connectionUiStatus.innerHTML = `<span class="w-1 h-1 rounded-full bg-slate-600"></span><span>NO DATABASE</span>`;
+        } else if (scanned < total) {
+            // Streaming: the panel is usable right now, more databases are landing.
+            connectionUiStatus.innerHTML = `<span class="w-1 h-1 rounded-full bg-amber-400 animate-pulse"></span><span>SYNC · ${scanned}/${total} DB</span>`;
+        } else if (loadedDbs.size > 0) {
+            connectionUiStatus.innerHTML = `<span class="w-1 h-1 rounded-full bg-cyan-400"></span><span>LIVE SYNC · ${total} DB</span>`;
         } else {
-            connectionUiStatus.innerHTML = loadedDbs.size > 0
-                ? `<span class="w-1 h-1 rounded-full bg-cyan-400"></span><span>LIVE SYNC · ${DB_NAMES.length} DB</span>`
-                : `<span class="w-1 h-1 rounded-full bg-amber-400"></span><span>CONNECTING...</span>`;
+            connectionUiStatus.innerHTML = `<span class="w-1 h-1 rounded-full bg-rose-400"></span><span>NO LIVE DATA · ${total} DB</span>`;
         }
     }
     calculateDashboardMetrics();
@@ -901,8 +1026,14 @@ function generateClientsView() {
         });
     });
 
+    const scanned = scannedCount();
+    const stillScanning = scanned < DB_NAMES.length;
+
     if (flat.length === 0) {
-        container.innerHTML = `<div class="col-span-full status-placeholder">No hardware profiles available.</div>`;
+        const placeholder = stillScanning && DB_NAMES.length > 0
+            ? `<div class="col-span-full status-placeholder">Scanning databases… ${scanned} / ${DB_NAMES.length} answered, no devices yet — cards appear the moment a database replies.</div>`
+            : `<div class="col-span-full status-placeholder">No hardware profiles available.</div>`;
+        container.innerHTML = placeholder;
         return;
     }
 
@@ -915,6 +1046,22 @@ function generateClientsView() {
     flat.sort((a, b) => a.dbName.localeCompare(b.dbName) || a.devId.localeCompare(b.devId));
 
     let html = '';
+
+    // Large lists: tell the user data is already usable and more is coming —
+    // nothing waits for the slowest URL.
+    if (stillScanning && DB_NAMES.length >= SCAN_STRIP_MIN_DB) {
+        const pct = Math.max(1, Math.min(100, Math.round((scanned / Math.max(1, DB_NAMES.length)) * 100)));
+        html += `
+            <div class="scan-strip col-span-full">
+                <div class="scan-strip-head">
+                    <span class="material-icons scan-strip-icon">sync</span>
+                    <span class="scan-strip-title">Streaming live — ${flat.length} device${flat.length === 1 ? '' : 's'} from ${scanned} of ${DB_NAMES.length} databases</span>
+                    <span class="scan-strip-count">${scanned} / ${DB_NAMES.length}</span>
+                </div>
+                <div class="scan-strip-track"><div class="scan-strip-bar" style="width:${pct}%"></div></div>
+            </div>`;
+    }
+
     flat.forEach(({ dbName, devId, key }) => {
         if (selectedDeviceFilter !== 'all' && selectedDeviceFilter !== key) return;
         const item = clientRecord(dbName, devId);
@@ -1643,6 +1790,17 @@ const dbUrlCounter = $('dbUrlCounter');
 const dbManagerFeedback = $('dbManagerFeedback');
 const addDbBtn = $('addDbBtn');
 const clearDbsBtn = $('clearDbsBtn');
+const dbVerifyToggle = $('dbVerifyToggle');
+const checkLinkedDbsBtn = $('checkLinkedDbsBtn');
+const dbCheckProgress = $('dbCheckProgress');
+const dbCheckBar = $('dbCheckBar');
+const dbCheckStatus = $('dbCheckStatus');
+const dbCheckCancelBtn = $('dbCheckCancelBtn');
+
+const VERIFY_PREF_KEY = 'noobJsk.matrix.verify.v1';
+const dbHealth = {};                    // url -> 'live' | 'locked' (last probe verdict)
+let dbCheckRunning = false;             // a liveness sweep is in flight
+let dbCheckController = null;           // its AbortController (Stop button)
 
 function setDbManagerFeedback(message, tone = 'idle') {
     if (!dbManagerFeedback) return;
@@ -1658,12 +1816,72 @@ function pendingDbUrls() {
         .filter(Boolean);
 }
 
+function readsVerificationPreference() {
+    try { return localStorage.getItem(VERIFY_PREF_KEY) !== 'off'; } catch (error) { return true; }
+}
+
+function saveVerificationPreference(on) {
+    try { localStorage.setItem(VERIFY_PREF_KEY, on ? 'on' : 'off'); } catch (error) { /* ignore */ }
+}
+
 function updateDbCounter() {
     if (!dbUrlCounter) return;
     const pending = pendingDbUrls().length;
     const linked = dbConnections.length;
-    dbUrlCounter.textContent = `${linked} linked${pending ? ` · +${pending} pending` : ''}`;
-    if (addDbBtn) addDbBtn.disabled = pending === 0;
+    dbUrlCounter.textContent = `${linked} linked${pending ? ` · +${pending} pending` : ''}${dbCheckRunning ? ' · checking' : ''}`;
+    if (addDbBtn) addDbBtn.disabled = dbCheckRunning || pending === 0;
+}
+
+// ─── LIVENESS SWEEP UI ───
+function showDbCheck(total, label = 'Checking') {
+    if (dbCheckProgress) dbCheckProgress.hidden = false;
+    if (dbCheckBar) dbCheckBar.style.width = '0%';
+    if (dbCheckStatus) dbCheckStatus.textContent = `${label} 0 / ${total} …`;
+}
+
+function updateDbCheck({ done, total, live, locked, dead }, label = 'Checking') {
+    if (dbCheckBar) dbCheckBar.style.width = `${total ? Math.max(2, Math.round((done / total) * 100)) : 100}%`;
+    if (dbCheckStatus) {
+        dbCheckStatus.textContent = `${label} ${done} / ${total} · ${live + locked} live · ${dead} dead`;
+    }
+    if (dbUrlCounter && dbCheckRunning) dbUrlCounter.textContent = `${dbConnections.length} linked · ${live + locked} live · ${dead} dead`;
+}
+
+function hideDbCheck() {
+    if (dbCheckProgress) dbCheckProgress.hidden = true;
+    if (dbCheckBar) dbCheckBar.style.width = '0%';
+}
+
+function setDbCheckRunning(running) {
+    dbCheckRunning = running;
+    if (checkLinkedDbsBtn) checkLinkedDbsBtn.disabled = running;
+    if (clearDbsBtn) clearDbsBtn.disabled = running;
+    if (dbVerifyToggle) dbVerifyToggle.disabled = running;
+    if (dbCheckCancelBtn) dbCheckCancelBtn.hidden = !running;
+    updateDbCounter();
+}
+
+function beginDbCheck(total, label) {
+    dbCheckController = typeof AbortController === 'function' ? new AbortController() : null;
+    setDbCheckRunning(true);
+    showDbCheck(total, label);
+    return dbCheckController ? dbCheckController.signal : null;
+}
+
+function endDbCheck() {
+    setDbCheckRunning(false);
+    hideDbCheck();
+    dbCheckController = null;
+}
+
+function dbCheckLabel(entry) {
+    return entry.name || entry.label || entry.url;
+}
+
+function deadPreview(dead, limit = 3) {
+    return dead.slice(0, limit)
+        .map(entry => `${dbCheckLabel(entry)} (${entry.reason || 'dead'})`)
+        .join(' · ');
 }
 
 // Drops every listener + cached record belonging to one database.
@@ -1686,6 +1904,11 @@ function detachDatabase(dbName) {
         if (parseKey(key).dbName === dbName) delete smsState[key];
     });
 
+    const removedUrl = databaseUrlFor(dbName);
+    forgetCachedLayout(removedUrl);
+    if (removedUrl) delete dbHealth[removedUrl];
+    layoutRevalidated.delete(dbName);
+    settledDbs.delete(dbName);
     delete dbLayout[dbName];
     delete simsSidecar[dbName];
     delete smsOnlyDevices[dbName];
@@ -1736,6 +1959,7 @@ function renderDatabaseManager() {
                     <div class="db-row-head">
                         <span class="db-row-name">${escapeHtml(dbLabel(connection.name))}</span>
                         <span class="db-chip">${connection.isCustom ? 'yours' : 'built-in'}</span>
+                        ${dbHealth[connection.url] ? `<span class="db-chip db-chip-health is-${dbHealth[connection.url]}">${dbHealth[connection.url] === 'live' ? 'live' : 'no read access'}</span>` : ''}
                     </div>
                     <span class="db-row-url">${escapeHtml(connection.url)}</span>
                 </div>
@@ -1779,23 +2003,96 @@ function syncAfterRegistryChange() {
     scheduleUiRefresh();
 }
 
-function handleAddDatabases() {
-    if (!dbUrlInput) return;
+// ─── LINK (validate → probe → keep only what answers) ───
+async function handleAddDatabases() {
+    if (!dbUrlInput || dbCheckRunning) return;
     const raw = dbUrlInput.value;
     if (!raw.trim()) {
         setDbManagerFeedback('Paste at least one database URL first.', 'warn');
         return;
     }
 
-    const result = addDatabaseUrls(raw);
+    const parsed = parseDatabaseUrls(raw);
+    const verify = dbVerifyToggle ? dbVerifyToggle.checked !== false : true;
+
+    // Nothing new to do (all duplicates / invalid) — say so and stop.
+    if (parsed.entries.length === 0) {
+        const problems = [...parsed.invalid, ...parsed.duplicates];
+        const onlyDuplicates = parsed.invalid.length === 0 && parsed.duplicates.every(item => item.reason === 'Already linked');
+        const preview = problems.slice(0, 3).map(item => `${item.input || '(empty)'} — ${item.reason}`).join('  ·  ');
+        setDbManagerFeedback(
+            onlyDuplicates
+                ? `${problems.length === 1 ? 'That URL is' : `All ${problems.length} URLs are`} already linked — use “Re-check linked” to prune the dead ones.`
+                : `${problems.length} skipped: ${preview}`,
+            'warn'
+        );
+        toast(`${problems.length} URL${problems.length === 1 ? '' : 's'} skipped`, 'error');
+        updateDbCounter();
+        return;
+    }
+
+    let kept = parsed.entries;
+    let swept = null;
+
+    if (verify) {
+        const signal = beginDbCheck(parsed.entries.length, 'Checking');
+        try {
+            // Every URL is probed in parallel: only the ones that answer are kept.
+            swept = await probeDatabaseUrls(parsed.entries, {
+                signal,
+                onProgress: info => updateDbCheck(info, 'Checking')
+            });
+        } finally {
+            endDbCheck();
+        }
+
+        if (swept.cancelled) {
+            setDbManagerFeedback(`Check stopped after ${swept.checked} of ${swept.total} — nothing was linked. Press Link again to run a fresh check.`, 'warn');
+            toast('Check stopped', 'info');
+            updateDbCounter();
+            return;
+        }
+
+        if (swept.dead.length > 0) {
+            console.info(`[db] ${swept.dead.length} dead URL(s) dropped:\n` +
+                swept.dead.slice(0, 100).map(entry => `  ${entry.url} — ${entry.reason}`).join('\n') +
+                (swept.dead.length > 100 ? `\n  … ${swept.dead.length - 100} more` : ''));
+        }
+
+        kept = [...swept.live, ...swept.locked];
+        if (kept.length === 0) {
+            setDbManagerFeedback(`All ${parsed.entries.length} URL${parsed.entries.length === 1 ? '' : 's'} failed the check — nothing was linked. If this looks wrong (offline, or the network blocks the probe), untick “Check every URL first” and link them anyway.`, 'warn');
+            toast('No live database found', 'error');
+            updateDbCounter();
+            return;
+        }
+    }
+
+    if (swept) {
+        swept.live.forEach(entry => { dbHealth[entry.url] = 'live'; });
+        swept.locked.forEach(entry => { dbHealth[entry.url] = 'locked'; });
+    }
+
+    const result = addDatabaseUrls(kept.map(entry => entry.url));
     const addedNames = result.added.map(connection => connection.name);
 
     if (addedNames.length > 0) {
         dbUrlInput.value = '';
         syncAfterRegistryChange();
-        toast(`${addedNames.length} database${addedNames.length === 1 ? '' : 's'} linked`, 'success');
+        pruneLayoutCache();
+        toast(`${addedNames.length} live database${addedNames.length === 1 ? '' : 's'} linked`, 'success');
         initDatabasePool(addedNames);
     }
+
+    const deadCount = swept ? swept.dead.length : 0;
+    const lockedCount = swept ? swept.locked.length : 0;
+    const parts = [];
+    if (addedNames.length > 0) parts.push(`${addedNames.length} live linked`);
+    if (deadCount > 0) parts.push(`${deadCount} dead removed — ${deadPreview(swept.dead)}`);
+    if (lockedCount > 0) parts.push(`${lockedCount} locked (rules deny anonymous reads)`);
+    if (parsed.invalid.length > 0) parts.push(`${parsed.invalid.length} invalid`);
+    if (parsed.duplicates.length > 0) parts.push(`${parsed.duplicates.length} duplicate`);
+    if (result.skipped.length > 0) parts.push(`${result.skipped.length} skipped`);
 
     if (addedNames.length > 0 && result.persisted === false) {
         setDbManagerFeedback(`${addedNames.length} linked, but this browser refused to store the list (storage full or blocked) — they will be gone after a reload.`, 'warn');
@@ -1804,17 +2101,72 @@ function handleAddDatabases() {
         return;
     }
 
-    if (result.skipped.length > 0) {
-        const preview = result.skipped.slice(0, 3)
-            .map(item => `${item.input || '(empty)'} — ${item.reason}`)
-            .join('  ·  ');
-        setDbManagerFeedback(`${result.skipped.length} skipped: ${preview}`, 'warn');
-        toast(`${result.skipped.length} URL${result.skipped.length === 1 ? '' : 's'} skipped`, 'error');
-    } else if (addedNames.length > 0) {
+    if (parsed.duplicates.length > 0 && verify) {
+        parts.push('already-linked URLs were left alone — use “Re-check linked” to prune the dead ones');
+    }
+
+    if (deadCount > 0) {
+        setDbManagerFeedback(parts.join(' · '), 'warn');
+        toast(`${deadCount} dead URL${deadCount === 1 ? '' : 's'} removed`, 'info');
+    } else if (parts.length > 0) {
+        setDbManagerFeedback(parts.join(' · '), addedNames.length > 0 ? 'idle' : 'warn');
+    } else {
         setDbManagerFeedback('', 'idle');
     }
 
     updateDbCounter();
+}
+
+// ─── RE-CHECK EVERY LINKED DATABASE (unlink the dead ones) ───
+async function handleCheckLinkedDatabases() {
+    if (dbCheckRunning) return;
+    const connections = dbConnections.slice();
+    if (connections.length === 0) {
+        setDbManagerFeedback('Nothing linked yet — paste a URL above to start.', 'warn');
+        return;
+    }
+
+    const entries = connections.map(connection => ({ url: connection.url, name: connection.name }));
+    const signal = beginDbCheck(entries.length, 'Re-checking');
+    let swept;
+    try {
+        swept = await probeDatabaseUrls(entries, {
+            signal,
+            onProgress: info => updateDbCheck(info, 'Re-checking')
+        });
+    } finally {
+        endDbCheck();
+    }
+
+    if (swept.cancelled) {
+        setDbManagerFeedback(`Stopped after ${swept.checked} of ${swept.total} — nothing was unlinked.`, 'warn');
+        toast('Check stopped', 'info');
+        return;
+    }
+
+    swept.live.forEach(entry => { if (entry.url) dbHealth[entry.url] = 'live'; });
+    swept.locked.forEach(entry => { if (entry.url) dbHealth[entry.url] = 'locked'; });
+    swept.dead.forEach(entry => { if (entry.url) delete dbHealth[entry.url]; });
+
+    const deadNames = swept.dead.map(entry => entry.name).filter(Boolean);
+    deadNames.forEach(name => {
+        detachDatabase(name);
+        removeConnection(name);
+    });
+
+    syncAfterRegistryChange();
+    pruneLayoutCache();
+
+    const aliveCount = swept.live.length + swept.locked.length;
+    if (deadNames.length === 0) {
+        const lockedNote = swept.locked.length > 0 ? ` ${swept.locked.length} allow no anonymous reads.` : '';
+        setDbManagerFeedback(`All ${aliveCount} linked databases answered — nothing to remove.${lockedNote}`, 'idle');
+        toast('Every linked database is live', 'success');
+        return;
+    }
+
+    setDbManagerFeedback(`${aliveCount} live kept · ${deadNames.length} dead unlinked — ${deadPreview(swept.dead)}`, 'warn');
+    toast(`${deadNames.length} dead database${deadNames.length === 1 ? '' : 's'} removed`, 'info');
 }
 
 async function handleRemoveDatabase(name) {
@@ -1865,6 +2217,16 @@ function initDatabaseManagerUi() {
     }
     if (addDbBtn) addDbBtn.addEventListener('click', handleAddDatabases);
     if (clearDbsBtn) clearDbsBtn.addEventListener('click', handleClearDatabases);
+    if (checkLinkedDbsBtn) checkLinkedDbsBtn.addEventListener('click', handleCheckLinkedDatabases);
+    if (dbCheckCancelBtn) {
+        dbCheckCancelBtn.addEventListener('click', () => {
+            if (dbCheckController) dbCheckController.abort();
+        });
+    }
+    if (dbVerifyToggle) {
+        dbVerifyToggle.checked = readsVerificationPreference();
+        dbVerifyToggle.addEventListener('change', () => saveVerificationPreference(dbVerifyToggle.checked));
+    }
 
     if (dbManagerModal) {
         dbManagerModal.querySelectorAll('[data-close-db-manager]').forEach(element => {

@@ -280,6 +280,286 @@ export function forgetStoredDatabases() {
     try { storage.removeItem(STORAGE_KEY); } catch (error) { /* ignore */ }
 }
 
+// ════════════════════════════════════════════════════════════
+// ─── LIVENESS CHECK (add-time auto-prune) ───
+// ════════════════════════════════════════════════════════════
+// Every URL is probed with one tiny shallow REST read before it is linked, so
+// a pasted list of 1800 hosts keeps only the ones that actually answer. Dead
+// hosts are never written to localStorage.
+//
+//   live    HTTP 200 → the database exists and is readable
+//   locked  HTTP 401/403 → the database exists but its rules deny anonymous
+//           reads; it stays linked (it is not dead) but can show no data
+//   dead    DNS/network failure, timeout, 404, 5xx → dropped
+export const PROBE_TIMEOUT_MS = 7000;    // per-URL ceiling
+export const PROBE_CONCURRENCY = 16;     // parallel probes
+
+export function probeEndpoint(url) {
+    const base = String(url || '').trim().replace(/\/+$/, '');
+    if (!base) return '';
+    return `${base}/.json?shallow=true&print=silent`;
+}
+
+// Returns { url, status: 'live'|'locked'|'dead', httpStatus, reason }.
+export async function probeDatabaseUrl(url, { timeoutMs = PROBE_TIMEOUT_MS, fetchImpl = null, signal = null } = {}) {
+    const endpoint = probeEndpoint(url);
+    if (!endpoint) return { url, status: 'dead', httpStatus: 0, reason: 'Empty URL' };
+
+    const doFetch = fetchImpl || (typeof fetch === 'function' ? fetch : null);
+    if (!doFetch) return { url, status: 'dead', httpStatus: 0, reason: 'fetch() unavailable' };
+
+    const budgetMs = Math.max(250, Number(timeoutMs) || PROBE_TIMEOUT_MS);
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const forwardAbort = () => { if (controller) controller.abort(); };
+    const outerSignal = signal && typeof signal.addEventListener === 'function' ? signal : null;
+    if (outerSignal && controller) {
+        if (outerSignal.aborted) controller.abort();
+        else outerSignal.addEventListener('abort', forwardAbort, { once: true });
+    }
+
+    // The race guarantees this function always settles, even if a browser (or a
+    // proxy) leaves the request hanging without honouring the abort signal.
+    let timer = null;
+    const watchdog = new Promise((resolve, reject) => {
+        timer = setTimeout(() => {
+            if (controller) controller.abort();
+            reject(Object.assign(new Error('probe timeout'), { name: 'AbortError' }));
+        }, budgetMs);
+    });
+
+    try {
+        const response = await Promise.race([
+            doFetch(endpoint, {
+                cache: 'no-store',
+                headers: { Accept: 'application/json' },
+                signal: controller ? controller.signal : undefined
+            }),
+            watchdog
+        ]);
+        const httpStatus = response && typeof response.status === 'number' ? response.status : 0;
+        if (response && (response.ok || httpStatus === 200)) {
+            return { url, status: 'live', httpStatus };
+        }
+        if (httpStatus === 401 || httpStatus === 403) {
+            return { url, status: 'locked', httpStatus, reason: 'read access denied' };
+        }
+        if (httpStatus === 404) return { url, status: 'dead', httpStatus, reason: 'database not found' };
+        if (httpStatus === 0) return { url, status: 'dead', httpStatus, reason: 'no response' };
+        return { url, status: 'dead', httpStatus, reason: `HTTP ${httpStatus}` };
+    } catch (error) {
+        const name = error && error.name;
+        if (outerSignal && outerSignal.aborted) return { url, status: 'dead', httpStatus: 0, reason: 'cancelled' };
+        if (name === 'AbortError') return { url, status: 'dead', httpStatus: 0, reason: `no reply in ${Math.max(1, Math.round(budgetMs / 1000))}s` };
+        return { url, status: 'dead', httpStatus: 0, reason: 'unreachable' };
+    } finally {
+        if (timer) clearTimeout(timer);
+        if (outerSignal) outerSignal.removeEventListener('abort', forwardAbort);
+    }
+}
+
+// Splits a pasted blob into usable URLs, already de-duplicated against the
+// registry and against itself. Invalid entries are returned, not thrown.
+export function parseDatabaseUrls(input) {
+    const entries = Array.isArray(input) ? input : String(input == null ? '' : input).split(/[\r\n,;]+/);
+    const seen = new Set();
+    const out = { entries: [], invalid: [], duplicates: [] };
+
+    for (const entry of entries) {
+        const value = String(entry == null ? '' : entry).trim();
+        if (!value) continue;
+
+        const parsed = parseDatabaseUrl(value);
+        if (parsed.error) {
+            out.invalid.push({ input: value, reason: parsed.error });
+            continue;
+        }
+        const key = normaliseUrl(parsed.url);
+        const existing = dbConnections.find(connection => normaliseUrl(connection.url) === key);
+        if (existing) {
+            out.duplicates.push({ input: value, url: parsed.url, reason: 'Already linked', name: existing.name });
+            continue;
+        }
+        if (seen.has(key)) {
+            out.duplicates.push({ input: value, url: parsed.url, reason: 'Repeated in this batch' });
+            continue;
+        }
+        seen.add(key);
+        out.entries.push({ url: parsed.url, label: parsed.label, input: value });
+    }
+
+    return out;
+}
+
+// Probes a whole batch with a bounded pool and reports progress per URL.
+// `onProgress({ done, total, live, locked, dead, url, status, reason })` is
+// called after every single verdict, so the dialog can update live.
+export async function probeDatabaseUrls(entries, {
+    concurrency = PROBE_CONCURRENCY,
+    timeoutMs = PROBE_TIMEOUT_MS,
+    fetchImpl = null,
+    signal = null,
+    onProgress = null
+} = {}) {
+    const list = (entries || [])
+        .map(entry => (typeof entry === 'string' ? { url: entry } : entry))
+        .filter(entry => entry && entry.url)
+        .map((entry, index) => ({ ...entry, index }));
+
+    const queue = [...list];
+    const live = [];
+    const locked = [];
+    const dead = [];
+    const total = queue.length;
+    let done = 0;
+
+    const cancelled = () => !!(signal && signal.aborted);
+    const workerCount = Math.max(1, Math.min(Math.max(1, Number(concurrency) || 1), total || 1));
+
+    const worker = async () => {
+        while (queue.length > 0) {
+            if (cancelled()) return;
+            const entry = queue.shift();
+            let verdict;
+            try {
+                verdict = await probeDatabaseUrl(entry.url, { timeoutMs, fetchImpl, signal });
+            } catch (error) {
+                verdict = { url: entry.url, status: 'dead', httpStatus: 0, reason: 'probe failed' };
+            }
+            const bucket = verdict.status === 'live' ? live : (verdict.status === 'locked' ? locked : dead);
+            bucket.push({ ...entry, ...verdict });
+            done += 1;
+            if (typeof onProgress === 'function') {
+                try {
+                    onProgress({
+                        done, total,
+                        live: live.length, locked: locked.length, dead: dead.length,
+                        url: entry.url, status: verdict.status, reason: verdict.reason || ''
+                    });
+                } catch (error) { /* a broken listener must not stop the sweep */ }
+            }
+        }
+    };
+
+    if (total > 0) await Promise.all(Array.from({ length: workerCount }, worker));
+
+    const byIndex = (a, b) => a.index - b.index;
+    live.sort(byIndex); locked.sort(byIndex); dead.sort(byIndex);
+
+    return { live, locked, dead, total, checked: done, cancelled: cancelled() };
+}
+
+// ════════════════════════════════════════════════════════════
+// ─── LAYOUT CACHE (instant re-render after a reload) ───
+// ════════════════════════════════════════════════════════════
+// Without this every database needs 2–6 REST discovery reads before its first
+// listener attaches — barely noticeable for 3 databases, minutes for 1800.
+// The resolved paths are cached per URL (12h) so a reload attaches listeners
+// immediately and data appears straight away.
+export const LAYOUT_CACHE_KEY = 'noobJsk.matrix.layouts.v1';
+export const LAYOUT_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+
+function readLayoutStore() {
+    const storage = safeStorage();
+    if (!storage) return {};
+    try {
+        const raw = storage.getItem(LAYOUT_CACHE_KEY);
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch (error) {
+        return {};
+    }
+}
+
+function writeLayoutStore(store) {
+    const storage = safeStorage();
+    if (!storage) return false;
+    try {
+        storage.setItem(LAYOUT_CACHE_KEY, JSON.stringify(store));
+        return true;
+    } catch (error) {
+        return false;   // quota — the cache is a nicety, never a requirement
+    }
+}
+
+// Only the paths are cached: device key lists can run to hundreds of entries
+// per database and would blow the storage quota on a large list.
+function cacheableLayout(layout) {
+    if (!layout || typeof layout !== 'object') return null;
+    const pick = value => (value ? String(value) : null);
+    const clientsPath = pick(layout.clientsPath);
+    // A layout without a clients node needs the live discovery pass to seed the
+    // SMS device list, so it is not worth caching.
+    if (!clientsPath) return null;
+    return {
+        base: pick(layout.base) || '',
+        clientsPath,
+        smsPath: pick(layout.smsPath),
+        botUsersPath: pick(layout.botUsersPath),
+        pinsPath: pick(layout.pinsPath),
+        simPath: pick(layout.simPath),
+        schemaId: Number(layout.schemaId) || null,
+        source: layout.source || 'defaults'
+    };
+}
+
+export function writeCachedLayout(url, layout, { now = Date.now() } = {}) {
+    const key = normaliseUrl(url);
+    const cached = cacheableLayout(layout);
+    if (!key || !cached) return false;
+    const store = readLayoutStore();
+    store[key] = { at: now, layout: cached };
+    return writeLayoutStore(store);
+}
+
+export function readCachedLayout(url, { now = Date.now(), ttlMs = LAYOUT_CACHE_TTL_MS } = {}) {
+    const key = normaliseUrl(url);
+    if (!key) return null;
+    const entry = readLayoutStore()[key];
+    if (!entry || !entry.layout || typeof entry.layout !== 'object') return null;
+    const at = Number(entry.at) || 0;
+    if (!at || now - at > ttlMs || now - at < -60000) return null;
+    const cached = cacheableLayout(entry.layout);
+    if (!cached) return null;
+    return {
+        ...cached,
+        deviceKeys: null,
+        smsDeviceKeys: null,
+        simMerged: true,
+        fromCache: true,
+        cachedAt: at,
+        source: cached.source || 'cache'
+    };
+}
+
+export function forgetCachedLayout(url) {
+    const key = normaliseUrl(url);
+    if (!key) return false;
+    const store = readLayoutStore();
+    if (!(key in store)) return false;
+    delete store[key];
+    writeLayoutStore(store);
+    return true;
+}
+
+export function clearLayoutCache() {
+    const storage = safeStorage();
+    if (!storage) return false;
+    try { storage.removeItem(LAYOUT_CACHE_KEY); return true; } catch (error) { return false; }
+}
+
+// Drops cache entries for databases that are no longer linked.
+export function pruneLayoutCache() {
+    const store = readLayoutStore();
+    const live = new Set(dbConnections.map(connection => normaliseUrl(connection.url)));
+    let removed = 0;
+    Object.keys(store).forEach(key => {
+        if (!live.has(key)) { delete store[key]; removed += 1; }
+    });
+    if (removed > 0) writeLayoutStore(store);
+    return removed;
+}
+
 // ─── BACKWARD-COMPATIBLE HELPERS ───
 export function getConnection(name) {
     return dbConnections.find(connection => connection.name === name) || null;
