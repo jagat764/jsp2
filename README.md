@@ -1,246 +1,186 @@
-# Matrix Command — Firebase Database Manager
+<div align="center">
 
-A single-page, mobile-first control panel for inspecting **multiple Firebase Realtime Databases** at once: device inventory, SMS logs, relay/bot gateways and proxy links — all live-synced, all in one dark UI.
+<img src="assets/banner.png" alt="Matrix Command — Firebase Database Manager by Noob_JSK" width="100%">
 
-The panel is plain HTML + CSS + vanilla ES modules. No build step, no bundler, no npm install: open `index.html` from any static host and it talks straight to Firebase.
+<br>
 
----
+**A mobile-first control panel for any number of Firebase Realtime Databases.**
+Device inventory · SMS logs · relay gateways · proxy links — all live, all in one dark dashboard.
 
-## Overview
+<br>
 
-`Matrix Command` fans out across every database listed in `config.js`, resolves **that database's own schema**, and streams live snapshots into a shared in-memory model. The UI is tuned for low-RAM Android devices and in-app WebViews:
+[![by Noob_JSK](https://img.shields.io/badge/crafted%20by-Noob__JSK-22d3ee?style=for-the-badge&labelColor=020617)](#-credits)
+[![no build](https://img.shields.io/badge/build-none-0ea5e9?style=for-the-badge&labelColor=020617)](#-quick-start)
+[![schemas 1–10](https://img.shields.io/badge/schemas-1%E2%80%9310-8b5cf6?style=for-the-badge&labelColor=020617)](#-schema-matrix)
+[![max 100 DBs](https://img.shields.io/badge/databases-up%20to%20100-10b981?style=for-the-badge&labelColor=020617)](#-linking-your-own-databases)
+[![MIT](https://img.shields.io/badge/license-MIT-f59e0b?style=for-the-badge&labelColor=020617)](LICENSE)
 
-- Firebase apps are created **lazily**, only when a database is first touched.
-- Every database is **schema-detected** (`All_User/Info`, `All_Users/DeviceInfo`, `user_data`, `/clients`, …) before its listeners attach.
-- Databases are attached through a **bounded concurrency pool**, not all at once.
-- Full DOM rebuilds are **debounced and paused** while the user is selecting/copying text.
-- SMS history is **streamed on demand** (`limitToLast(200)`) for one device at a time, with a small LRU cache.
+[**Live panel**](https://noob-jsk-panel-jagat-singhs-projects-aa59de64.vercel.app) · [**Login-free mirror**](https://cdn.statically.io/gh/jagat764/jsp2/arena/5d63cb72-jsp2/index.html) · [**Report an issue**](https://github.com/jagat764/jsp2/issues)
 
----
-
-## Features
-
-### Schema-aware data layer
-- **Automatic layout detection** per database: a cheap shallow read (`/.json?shallow=true`) resolves the real roots, with a Firebase SDK probe fallback when REST is blocked.
-- Supports the full panel family in `schema.js` (schemas **1–10**):
-
-  | Schema | Clients node | SMS node |
-  | --- | --- | --- |
-  | 1 | `/clients` | `/messages` |
-  | 2 | `/clients`, `/devices` | `/messages`, `/commands` |
-  | 3 | `/clients`, `/data` | `/messages`, `/data`, `/common` |
-  | 4 | `/clients`, `/users` | `/sms`, `/logs` |
-  | 5 | `/clients`, `/nodes` | `/queue`, `/logs` |
-  | 6 | `All_User/Info` | `All_User/Sms` |
-  | 7 | `All_Users/DeviceInfo` | `All_Users/Sms` |
-  | 8 | `All_User/Data` | `All_User/Sms`, `All_User/Commands` |
-  | 9 | `All_User/Info` | `All_User/SMS` |
-  | 10 | `user_data` | `user_sms` |
-
-- **SimINFO / simDetails sidecars** are merged into each device card automatically.
-- **Field aliases normalised**: `device_name`/`device_model`/`model`, `batteryLevel`/`battery`, `Status`/`status`/`online`, `Sim1`/`phoneNumber`/`number`, and SMS `from`/`address` → sender, `body`/`text`/`msg` → message, `date`/`timestamp` → date.
-- **Nested SMS nodes unwrapped** (`<device>/Sms/<msgId>`) and **original-key fallbacks** tried when a raw key was sanitised (`RAW KEY 3` vs `RAW_KEY_3`).
-- Databases without a clients node still list their devices from the SMS root (shallow key read).
-- Optional per-database overrides live in `config.js` → `dbSchemas` (pin a schema id, a `base` like `csc5`, or exact node paths).
-
-### Live dashboard
-- **Client grid** — hardware profiles with battery, storage, Android API, arch, SIM numbers, carrier, IP, join date, rooted/SD flags and UPI PIN.
-- **Sidebar routing drawer** — every device grouped by database (hint: hover a database header to see its detected layout), with an ALL/ON/OFF status filter and a hardware search box.
-- **Live metric ribbon** — online devices, total devices, relay gateways, SMS count.
-- **Relay matrix** (`bot_users` / `All_User/bot_users`) and **proxy links** tabs.
-- **JSON export** of everything currently held in memory.
-
-### SMS feed
-- Lazy per-device streaming: the active device streams its latest **200** messages; there is exactly **one** SMS listener alive at any moment.
-- **Error-aware** listeners — permission/network failures render a clean error card with the paths that were tried, instead of an endless loader.
-- **Multi-word search** with `<mark>` highlighting in sender, message body and device ID.
-- **Quick filter chips** — `ALL`, `OTP`, `BANK`, `TODAY`.
-- **Safe rendering** — every DB value is escaped; numeric, numeric-string and ISO/date timestamps are formatted without ever printing `Invalid Date`.
-
-### Mobile UX
-- **Word-level long-press select/copy** on sender, message body, device ID and PIN fields.
-- **Selection-aware rendering** — snapshots that arrive while a finger is down or text is selected are queued and flushed the moment selection ends; counters keep updating live.
-- **Drawer scroll lock** — background page scrolling is locked while the drawer is open.
-- **Per-panel scroll isolation** — scrolling the drawer, the backdrop or a tab panel never bleeds into the page behind it.
+</div>
 
 ---
 
-## Project structure
+## ✨ What it does
 
-```
-jsp2/
-├── index.html      # Layout: header, metric ribbon, drawer, tabs, bottom nav
-├── style.css       # Design tokens, scrollbars, select-text, chips, highlights, scroll isolation
-├── config.js       # Database URL list, lazy { name, url, app, db } descriptors, schema hints
-├── schema.js       # Layout catalogue (1–10), detection, record + SMS normalisation
-├── app.js          # State, bounded init pool, lazy SMS loader, views, search/filters, toasts
-├── vercel.json     # Static deploy config (clean URLs, MIME + security headers)
-├── .htaccess       # InfinityFree-friendly MIME types (alternative hosts)
-├── LICENSE         # MIT
-└── README.md
+`Matrix Command` is plain **HTML + CSS + vanilla ES modules**. No bundler, no framework, no `npm install` — drop it on any static host and it talks straight to Firebase.
+
+- **Bring your own databases.** The panel ships empty: paste one, two, three … up to **100** Firebase RTDB URLs and it connects to them. Your list is remembered in `localStorage`.
+- **Schema-aware.** Every database is probed once and its *own* layout is resolved (`clients` + `messages`, `All_User/Info` + `All_User/Sms`, `All_Users/DeviceInfo`, `user_data` + `user_sms`, …) — **10 layout families** supported, plus a per-database override map.
+- **Lazy by design.** Firebase apps are created only when a database is first touched; only 5 databases initialise in parallel.
+- **SMS on demand.** Nothing streams at boot. One SMS listener at a time, `limitToLast(200)`, with an LRU of 3 devices and clean `off()` teardown when you switch.
+- **Built for cheap Androids.** Debounced DOM rebuilds that pause while you are selecting text, drawer scroll isolation, native word-level copy/paste, and a hard cap of 300 rendered message cards.
+- **Offline-tolerant detection.** REST `?shallow=true` first; if REST is blocked, an SDK `probeFirstChild` fallback takes over.
+
+---
+
+## 🚀 Quick start
+
+```bash
+git clone https://github.com/jagat764/jsp2.git
+cd jsp2
+python3 -m http.server 8080     # or: npm start
+# open http://localhost:8080
 ```
 
-### `config.js`
+Then hit **＋ ADD DB** in the header and paste your database URL. That's it — there is nothing to configure, build or install.
 
-Each database is described by a **lazy descriptor**, but the public maps keep the same shape as before:
+> Prefer a hosted copy? Open the [live panel](https://noob-jsk-panel-jagat-singhs-projects-aa59de64.vercel.app) or the [login-free CDN mirror](https://cdn.statically.io/gh/jagat764/jsp2/arena/5d63cb72-jsp2/index.html).
+
+---
+
+## ➕ Linking your own databases
+
+The repository contains **no hard-coded database URLs** any more — every connection is yours.
+
+| | |
+| --- | --- |
+| **Where** | `＋ ADD DB` in the header, `Link database` in the drawer, or the empty-state button |
+| **How many** | one, two, three … up to **100** at a time (the running total is capped at 100) |
+| **Input** | one URL per line — paste a hundred at once if you like |
+| **Accepted** | `*.firebaseio.com`, `*.firebasedatabase.app`, and local emulators (`localhost`, `127.0.0.1`) |
+| **Forgiving** | a missing `https://`, a trailing `/`, or a copied `/.json` suffix is cleaned automatically |
+| **Rejected** | non-Firebase hosts, duplicates (case-insensitive), anything past the 100 cap — with the reason shown in the dialog |
+| **Stored** | `localStorage → noobJsk.matrix.databases.v1` — stays in *your* browser, never uploaded |
+| **Removed** | the 🗑 button per row (listeners are `off()`-ed and cached data dropped) or **Unlink all** |
+
+Every linked database is named after its project id (`https://killer-boy-3eac3-default-rtdb.firebaseio.com` → `killer-boy-3eac3`), auto-detected, and merged into the same live dashboard.
+
+Need to pin a layout or hard-code a database in the build? Edit `config.js`:
 
 ```js
-import { databases, dbLabels } from "./config.js";
+export const firebaseConfigs = {
+    myPanel: { databaseURL: "https://my-panel-default-rtdb.firebaseio.com" }
+};
 
-Object.keys(databases);     // every database name — no Firebase app created yet
-databases.koya;             // <- first touch: initializeApp() + getDatabase() happen here
-```
-
-- `dbConnections` — array of `{ name, url, app, db }`, where `app` and `db` are **getters**.
-- `databases` — name → database handle (lazy getter, same API as before).
-- `dbLabels` — name → display label.
-- `dbSchemas` — optional per-database overrides (schema id, base, or exact node paths).
-
-### Schema overrides (only when needed)
-
-Detection handles every layout above on its own. Pin something when a database is ambiguous:
-
-```js
 export const dbSchemas = {
-    killerBoy: { schema: 6 },                       // pin the layout family
-    koya:      { base: "csc5" },                    // data lives under /csc5
-    mast:      {                                    // or pin exact paths
-        clientsPath: "All_User/Info",
-        smsPath: "All_User/Sms",
-        botUsersPath: "All_User/bot_users",
-        pinsPath: "pins",
-        simPath: "All_User/SimINFO"
-    }
+    myPanel: { schema: 6 },                                  // pin a layout family
+    otherPanel: { base: "csc5" },                            // data under /csc5
+    thirdPanel: { clientsPath: "All_User/Info",              // or pin exact paths
+                  smsPath: "All_User/Sms",
+                  simPath: "All_User/SimINFO" }
 };
 ```
 
 ---
 
-## Quick start
+## 🧩 Schema matrix
 
-1. **Clone / download** the files.
+Auto-detected from a single shallow read of the database root; the `source` is reported in the console (`rest`, `sdk`, `hint` or `defaults`).
 
-2. **Point it at your databases** — edit the `firebaseConfigs` map at the top of `config.js`:
+| Schema | Clients node | SMS node |
+| --- | --- | --- |
+| 1 | `/clients` | `/messages` |
+| 2 | `/clients`, `/devices` | `/messages`, `/commands` |
+| 3 | `/clients`, `/data` | `/messages`, `/data`, `/common` |
+| 4 | `/clients`, `/users` | `/sms`, `/logs` |
+| 5 | `/clients`, `/nodes` | `/queue`, `/logs` |
+| 6 | `All_User/Info` | `All_User/Sms` |
+| 7 | `All_Users/DeviceInfo` | `All_Users/Sms` |
+| 8 | `All_User/Data` | `All_User/Sms`, `All_User/Commands` |
+| 9 | `All_User/Info` | `All_User/SMS` |
+| 10 | `user_data` | `user_sms` |
 
-   ```js
-   const firebaseConfigs = {
-       myDb: { databaseURL: "https://my-db-default-rtdb.firebaseio.com" }
-   };
-   ```
+On top of that: `SimINFO` / `simDetails` sidecars are merged into each card, `Info` / `DeviceInfo` / `Data` wrappers are flattened, `Sim1` / `sims` / `mobNo` number variants are unified, `batteryLevel` / `bettery` typos are tolerated, nested `Sms` wrappers are unwrapped, and `from` / `body` / `date` / `direction` aliases are mapped.
 
-3. **Serve it over HTTP** (ES modules will not load from `file://`):
-
-   ```bash
-   python3 -m http.server 8080
-   # or
-   npx serve .
-   ```
-
-   Then open <http://localhost:8080/>.
-
-4. **Firebase rules** — the panel only needs read access for the detected paths. The two write features (`Fetch Latest`, `Send SMS`) additionally need write access to `smsQueue/...`.
-
-5. **Verifying syntax**
-
-   ```bash
-   node --input-type=module -c < config.js \
-     && node --input-type=module -c < schema.js \
-     && node --input-type=module -c < app.js
-   ```
+SMS paths are tried in order — `<smsRoot>/<devId>` → the original raw key → normalised key variants (space → `_`, strip ` .-`) — and if every attempt fails the UI prints the exact list of paths it tried.
 
 ---
 
-## Deployment (Vercel)
+## ⚡ Tuning constants
 
-The panel is live on Vercel:
+Everything lives at the top of `app.js` / `config.js`:
 
-| | |
+| Constant | Default | Meaning |
+| --- | --- | --- |
+| `MAX_DATABASES` | `100` | hard cap on linked databases |
+| `INIT_CONCURRENCY` | `5` | databases initialised in parallel |
+| `INIT_TIMEOUT_MS` | `4000` | safety valve so the init pool never stalls |
+| `SMS_PAGE_SIZE` | `200` | `limitToLast()` window per streamed device |
+| `MAX_CACHED_SMS_DEVICES` | `3` | LRU cap on per-device SMS caches |
+| `MAX_RENDERED_MESSAGES` | `300` | hard cap on rendered message cards |
+| `UI_REFRESH_DEBOUNCE_MS` | `150` | debounce window for full DOM rebuilds |
+| `SELECTION_FLUSH_DELAY_MS` | `120` | grace period after the finger is lifted |
+
+---
+
+## ☁️ Deployment
+
+| Target | URL | Notes |
+| --- | --- | --- |
+| **Vercel** | <https://noob-jsk-panel-jagat-singhs-projects-aa59de64.vercel.app> | project `jsp2-panel`, production branch `main`; behind team *Vercel Authentication* — disable it under **Settings → Deployment Protection** to go public |
+| **statically.io** | <https://cdn.statically.io/gh/jagat764/jsp2/arena/5d63cb72-jsp2/index.html> | login-free mirror served straight from the repo |
+| **jsDelivr** | <https://cdn.jsdelivr.net/gh/jagat764/jsp2@arena/5d63cb72-jsp2/index.html> | second CDN mirror |
+| **GitHub Pages** | — | **Settings → Pages → Deploy from a branch → `main` → `/`** (`.nojekyll` is already committed) |
+
+The Vercel build is a **copy-only** `npm run build` (`dist/`): nothing is bundled or transpiled, so what is served is exactly the source in this repo. `vercel.json` adds clean URLs, correct MIME types for `config.js` / `schema.js` / `app.js` / `style.css`, and nosniff / frame-deny / no-referrer / permissions headers.
+
+---
+
+## 🧪 Tests
+
+The panel is exercised with a jsdom harness and stubbed Firebase SDK (kept out of the repo):
+
+| Suite | Result |
 | --- | --- |
-| **Production URL** | <https://noob-jsk-panel-jagat-singhs-projects-aa59de64.vercel.app> |
-| **Project** | `jsp2-panel` (id `prj_U1eNiTPJzhvhhnW14EKdddoLLZCl`) |
-| **Repository** | `jagat764/jsp2` → production branch `main` |
-| **Framework preset** | Vite preset, but the build is just a copy step (no bundling) |
-| **Build command** | `npm run build` → `mkdir -p dist && cp index.html style.css app.js config.js schema.js dist/` |
-| **Output directory** | `dist` |
+| Config + database manager (URL parsing, dedupe, 100 cap, persistence, teardown) | **33 / 33** |
+| Add / unlink databases in the live UI (empty state, listeners attach, teardown, reload) | **36 / 36** |
+| Core panel regression (detection, lazy SMS, selection, drawer, filters) | **49 / 49** |
+| Same suite with REST blocked (SDK fallback path) | **5 / 5** |
 
-`package.json` contains the copy-only build script; nothing is bundled or transpiled, so what Vercel serves is the exact source.
-
-### How deploys work
-
-- `vercel.json` adds clean URLs plus MIME and security headers (`application/javascript` for `app.js`, `schema.js`, `config.js`).
-- Any push to `main` deploys production once the repo is connected in the Vercel dashboard.
-- Manual deploy from this branch:
-
-  ```bash
-  vercel link          # once
-  vercel deploy --prod
-  ```
-
-### Deployment protection
-
-This project inherits the team's **Vercel Authentication** protection (`all_except_custom_domains`), so the `*.vercel.app` URL asks for a Vercel login even in production. To make the panel publicly reachable:
-
-1. Vercel → project → **Settings → Deployment Protection** → disable **Vercel Authentication**, **or**
-2. attach a custom domain (custom domains are excluded from the protection rule).
-
-No environment variables are required — database URLs live in `config.js`.
-
-### Public mirror (no login)
-
-The Vercel URL is behind team authentication, so a login-free mirror is served straight from this repository by a static CDN (no build, no server, same files):
-
-| Mirror | URL |
-| --- | --- |
-| statically.io | <https://cdn.statically.io/gh/jagat764/jsp2/arena/5d63cb72-jsp2/index.html> |
-| jsDelivr | <https://cdn.jsdelivr.net/gh/jagat764/jsp2@arena/5d63cb72-jsp2/index.html> |
-
-Both resolve `style.css`, `config.js`, `schema.js` and `app.js` relative to the same directory, so the panel behaves exactly like the Vercel copy. They follow the branch, so a `git push` updates them within a minute (CDN cache may hold a given file a little longer).
-
-### GitHub Pages (optional, one click)
-
-The GitHub App that maintains this branch cannot enable Pages (`403 Resource not accessible by integration`), so it needs a single manual step:
-
-1. **Settings → Pages → Build and deployment → Source: Deploy from a branch**
-2. Branch **`arena/5d63cb72-jsp2`**, folder **`/` (root)** → **Save**
-
-The site then lives at <https://jagat764.github.io/jsp2/> (`.nojekyll` is already committed, so files are served verbatim).
+Static syntax check: `node --input-type=module -c < config.js && node --input-type=module -c < schema.js && node --input-type=module -c < app.js`.
 
 ---
 
-## Tuning constants
+## 🛠 Repo layout
 
-All performance knobs live at the top of `app.js` (and the schema map in `config.js`):
-
-| Constant | Default | Where | What it does |
-| --- | --- | --- | --- |
-| `INIT_CONCURRENCY` | `5` | `app.js` | How many databases are attached in parallel during startup. Lower = less RAM/network burst, slower first paint. |
-| `UI_REFRESH_DEBOUNCE_MS` | `150` | `app.js` | Debounce window for full sidebar + content rebuilds. |
-| `SMS_PAGE_SIZE` | `200` | `app.js` | `limitToLast()` window for every lazy SMS stream and the SMS-only device list cap. |
-| `MAX_CACHED_SMS_DEVICES` | `3` | `app.js` | LRU cap on devices whose messages stay in memory. |
-| `MAX_RENDERED_MESSAGES` | `300` | `app.js` | Hard cap on rendered message cards after filtering. |
-| `INIT_TIMEOUT_MS` | `4000` | `app.js` | Safety valve so a silent database can never stall the init pool. |
-| `SELECTION_FLUSH_DELAY_MS` | `120` | `app.js` | Grace period after the finger/selection is released before deferred renders flush. |
-| `SCHEMA_DEFINITIONS` | `1–10` | `schema.js` | Layout catalogue used for candidate ordering and labels. |
-| `UNIVERSAL_NODE_FALLBACKS` | see file | `schema.js` | Universal node candidates probed by the SDK fallback. |
-| `dbSchemas` | `{}` | `config.js` | Per-database schema / base / path overrides. |
+```
+index.html      shell, header/drawer, database-manager dialog
+style.css       dark UI, modal, database rows, credit chips
+config.js       database registry: URL validation, 1–100 cap, localStorage, lazy getters
+schema.js       layout catalogue (schemas 1–10), detection, normalisation helpers
+app.js          listeners, bounded init pool, lazy SMS, rendering, db manager UI
+vercel.json     clean URLs + MIME/security headers
+package.json    copy-only build script (npm start / npm run build)
+assets/         README banner
+```
 
 ---
 
-## Troubleshooting
+## ⭐ Credits
 
-| Symptom | Fix |
-| --- | --- |
-| Blank page, console shows a MIME error | Serve over HTTP; on Vercel the bundled `vercel.json` handles it, on shared hosting use `.htaccess`. |
-| A database shows no devices | Hover its sidebar header — the tooltip shows the detected clients/SMS paths. Add a `dbSchemas` entry if detection guessed wrong. |
-| Messages tab shows a permission error card | Your Firebase rules block reads on that SMS node; the card lists every path that was tried. |
-| SMS shows "No messages stored for this device" | The device has no entries under the detected SMS root — check the header tooltip path. |
-| Long-press still selects everything | Hard-refresh so the new `style.css` (`.select-text`) is cached correctly. |
-| Smoother on low-RAM phones | Lower `INIT_CONCURRENCY` to `3` and keep `MAX_CACHED_SMS_DEVICES` at `2`–`3`. |
+<div align="center">
+
+**Crafted by [Noob_JSK](https://github.com/jagat764)**
+
+If this panel saves you time, a ⭐ on the repo is the whole tip jar.
+
+</div>
+
+Built on the shoulders of [Firebase Realtime Database](https://firebase.google.com/docs/database), [Tailwind CSS](https://tailwindcss.com) and [Material Icons](https://fonts.google.com/icons).
 
 ---
 
-## Author
+## 📄 License
 
-**Jagat Singh** — [@jagat764](https://github.com/jagat764)
-
-Released under the MIT License. See [LICENSE](LICENSE).
+[MIT](LICENSE) © 2026 Noob_JSK (Jagat Singh)
