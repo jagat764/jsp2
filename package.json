@@ -6,9 +6,9 @@
   "type": "module",
   "scripts": {
     "start": "python3 -m http.server 8080",
-    "build": "mkdir -p dist && cp index.html style.css app.js config.js schema.js dist/ && cp README.md LICENSE dist/ 2>/dev/null || true"
+    "build": "mkdir -p dist/assets && cp index.html style.css app.js config.js schema.js dist/ && cp assets/*.png dist/assets/ && cp README.md LICENSE dist/"
   },
-  "author": "Noob_JSK (Jagat Singh)",
+  "author": "Noob_JSK",
   "keywords": [
     "firebase",
     "realtime-database",
@@ -17,9 +17,12 @@
     "dashboard",
     "noob-jsk"
   ],
-  "homepage": "https://noob-jsk-panel-jagat-singhs-projects-aa59de64.vercel.app",
+  "homepage": "https://noob-jsk-panel.vercel.app",
   "repository": {
     "type": "git",
     "url": "https://github.com/jagat764/jsp2.git"
+  },
+  "bugs": {
+    "url": "https://github.com/jagat764/jsp2/issues"
   }
 }
