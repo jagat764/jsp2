@@ -1,4 +1,13 @@
-import { databases, dbLabels, dbSchemas, getConnection } from "./config.js";
+import {
+    databases,
+    dbLabels,
+    dbSchemas,
+    getConnection,
+    dbConnections,
+    MAX_DATABASES,
+    addDatabaseUrls,
+    removeConnection
+} from "./config.js";
 import { ref, onValue, off, set, query, limitToLast } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-database.js";
 import {
     detectDatabaseLayout,
@@ -45,13 +54,29 @@ const dbLayout = {};                    // dbName -> resolved layout (clients/sm
 const simsSidecar = {};                 // dbName -> { devId: simRecord } from the SimINFO sidecar
 const smsOnlyDevices = {};              // dbName -> [devId] for databases without a clients node
 
-const DB_NAMES = Object.keys(databases);
-DB_NAMES.forEach(n => {
-    clientsData[n]  = {};
-    messagesData[n] = {};
-    botUsersData[n] = {};
-    pinsData[n]     = {};
-});
+// Flat list of linked databases, kept in sync with the registry in config.js so
+// that a database added or unlinked from the UI takes effect everywhere at once.
+const DB_NAMES = [];
+const dbListenerHandles = new Map();     // dbName -> [unsubscribe()]
+
+function ensureDbState(dbName) {
+    if (!clientsData[dbName])  clientsData[dbName]  = {};
+    if (!messagesData[dbName]) messagesData[dbName] = {};
+    if (!botUsersData[dbName]) botUsersData[dbName] = {};
+    if (!pinsData[dbName])     pinsData[dbName]     = {};
+}
+
+function syncDatabaseRegistry() {
+    const names = Object.keys(databases);
+    DB_NAMES.length = 0;
+    names.forEach(name => {
+        DB_NAMES.push(name);
+        ensureDbState(name);
+    });
+    return DB_NAMES;
+}
+
+syncDatabaseRegistry();
 
 // ─── DOM REFS ───
 const $ = id => document.getElementById(id);
@@ -370,6 +395,14 @@ function describeFirebaseError(error) {
 }
 
 async function attachDatabaseListeners(dbName) {
+    if (dbListenerHandles.has(dbName)) return;     // already streaming
+    if (!databases[dbName]) return;                // unlinked while queued
+
+    // Every listener is tracked so `detachDatabase()` can off() it cleanly.
+    const handles = [];
+    const track = unsub => { if (typeof unsub === 'function') handles.push(unsub); };
+    dbListenerHandles.set(dbName, handles);
+
     // Touching `databases[dbName]` is what lazily creates the Firebase app.
     const db = databases[dbName];
 
@@ -403,13 +436,20 @@ async function attachDatabaseListeners(dbName) {
         };
         timer = setTimeout(finish, INIT_TIMEOUT_MS);
 
+        // The database may have been unlinked while schema detection was in
+        // flight — never attach listeners for a connection that is gone.
+        if (!databases[dbName] || dbListenerHandles.get(dbName) !== handles) {
+            finish();
+            return;
+        }
+
         const softError = where => error => {
             console.warn(`[${dbName}] ${where} listener error:`, describeFirebaseError(error));
         };
 
         const clientsPath = clientsNodePath(dbName);
         if (layout && layout.clientsPath) {
-            onValue(ref(db, `/${clientsPath}`), snapshot => {
+            track(onValue(ref(db, `/${clientsPath}`), snapshot => {
                 clientsData[dbName] = snapshot.val() || {};
                 isClientsLoaded = true;
                 loadedDbs.add(dbName);
@@ -419,7 +459,7 @@ async function attachDatabaseListeners(dbName) {
             }, error => {
                 softError(clientsPath)(error);
                 finish();
-            });
+            }));
         } else {
             // No clients node anywhere — the SMS root seeds the device list.
             isClientsLoaded = true;
@@ -430,29 +470,33 @@ async function attachDatabaseListeners(dbName) {
         // SimINFO / simDetails sidecar next to info-style roots.
         if (layout && layout.simPath) {
             const simPath = joinPath(layout.base, layout.simPath);
-            onValue(ref(db, `/${simPath}`), snapshot => {
+            track(onValue(ref(db, `/${simPath}`), snapshot => {
                 simsSidecar[dbName] = snapshot.val() || {};
                 scheduleUiRefresh();
-            }, softError(simPath));
+            }, softError(simPath)));
         }
 
-        onValue(ref(db, `/${fullNodePath(layout, 'bot_users')}`), snapshot => {
+        track(onValue(ref(db, `/${fullNodePath(layout, 'bot_users')}`), snapshot => {
             botUsersData[dbName] = snapshot.val() || {};
             updateMetricsOnly();
             scheduleUiRefresh();
-        }, softError('bot_users'));
+        }, softError('bot_users')));
 
-        onValue(ref(db, `/${fullNodePath(layout, 'pins')}`), snapshot => {
+        track(onValue(ref(db, `/${fullNodePath(layout, 'pins')}`), snapshot => {
             pinsData[dbName] = snapshot.val() || {};
-        }, softError('pins'));
+        }, softError('pins')));
 
         // The SMS node is intentionally NOT attached here: messages stream lazily,
         // one device at a time, with limitToLast(SMS_PAGE_SIZE).
     });
 }
 
-async function initDatabasePool() {
-    const queue = [...DB_NAMES];
+async function initDatabasePool(names = DB_NAMES) {
+    const queue = [...names].filter(name => databases[name] && !dbListenerHandles.has(name));
+    if (queue.length === 0) {
+        scheduleUiRefresh();
+        return;
+    }
     const workerCount = Math.max(1, Math.min(INIT_CONCURRENCY, queue.length));
 
     const worker = async () => {
@@ -473,9 +517,13 @@ async function initDatabasePool() {
 // ─── METRICS ───
 function updateMetricsOnly() {
     if (connectionUiStatus) {
-        connectionUiStatus.innerHTML = loadedDbs.size > 0
-            ? `<span class="w-1 h-1 rounded-full bg-cyan-400"></span><span>LIVE SYNC · ${DB_NAMES.length} DB</span>`
-            : `<span class="w-1 h-1 rounded-full bg-amber-400"></span><span>CONNECTING...</span>`;
+        if (DB_NAMES.length === 0) {
+            connectionUiStatus.innerHTML = `<span class="w-1 h-1 rounded-full bg-slate-600"></span><span>NO DATABASE</span>`;
+        } else {
+            connectionUiStatus.innerHTML = loadedDbs.size > 0
+                ? `<span class="w-1 h-1 rounded-full bg-cyan-400"></span><span>LIVE SYNC · ${DB_NAMES.length} DB</span>`
+                : `<span class="w-1 h-1 rounded-full bg-amber-400"></span><span>CONNECTING...</span>`;
+        }
     }
     calculateDashboardMetrics();
     calculateBotCount();
@@ -755,7 +803,8 @@ exportDataBtn.addEventListener('click', () => {
 function renderActiveTabContent() {
     switch(currentActiveTab) {
         case 'clients':
-            if (isClientsLoaded) generateClientsView();
+            if (DB_NAMES.length === 0) renderNoDatabaseState();
+            else if (isClientsLoaded) generateClientsView();
             else $('clientsContainer').innerHTML = `<div class="col-span-full status-placeholder">Loading hardware profiles...</div>`;
             break;
         case 'messages':
@@ -1490,7 +1539,257 @@ function openSendSmsPanel() {
     createSendSmsPanel();
 })();
 
+// ════════════════════════════════════
+// ─── DATABASE MANAGER (add / unlink at runtime) ───
+// ════════════════════════════════════
+const dbManagerModal = $('dbManagerModal');
+const dbListContainer = $('dbListContainer');
+const dbUrlInput = $('dbUrlInput');
+const dbUrlCounter = $('dbUrlCounter');
+const dbManagerFeedback = $('dbManagerFeedback');
+const addDbBtn = $('addDbBtn');
+const clearDbsBtn = $('clearDbsBtn');
+
+function setDbManagerFeedback(message, tone = 'idle') {
+    if (!dbManagerFeedback) return;
+    dbManagerFeedback.textContent = message || '';
+    dbManagerFeedback.className = `db-manager-feedback${message ? ' is-visible' : ''} tone-${tone}`;
+}
+
+function pendingDbUrls() {
+    if (!dbUrlInput) return [];
+    return String(dbUrlInput.value || '')
+        .split(/[\r\n,;]+/)
+        .map(value => value.trim())
+        .filter(Boolean);
+}
+
+function updateDbCounter() {
+    if (!dbUrlCounter) return;
+    const pending = pendingDbUrls().length;
+    const linked = dbConnections.length;
+    dbUrlCounter.textContent = `${linked} / ${MAX_DATABASES} linked${pending ? ` · +${pending} pending` : ''}`;
+    dbUrlCounter.classList.toggle('is-full', linked >= MAX_DATABASES);
+    if (addDbBtn) addDbBtn.disabled = pending === 0 || linked >= MAX_DATABASES;
+}
+
+// Drops every listener + cached record belonging to one database.
+function detachDatabase(dbName) {
+    const handles = dbListenerHandles.get(dbName) || [];
+    handles.forEach(unsub => {
+        try { unsub(); } catch (error) { console.warn(`[${dbName}] listener teardown failed:`, error); }
+    });
+    dbListenerHandles.delete(dbName);
+
+    if (activeSms.dbName === dbName) {
+        detachActiveSmsListener();
+        activeSms = { key: null, dbName: null, devId: null, path: null, target: null };
+    }
+    Array.from(smsCache.keys()).forEach(key => {
+        const cached = smsCache.get(key);
+        if (cached && cached.dbName === dbName) smsCache.delete(key);
+    });
+    Object.keys(smsState).forEach(key => {
+        if (parseKey(key).dbName === dbName) delete smsState[key];
+    });
+
+    delete dbLayout[dbName];
+    delete simsSidecar[dbName];
+    delete smsOnlyDevices[dbName];
+    delete clientsData[dbName];
+    delete messagesData[dbName];
+    delete botUsersData[dbName];
+    delete pinsData[dbName];
+    loadedDbs.delete(dbName);
+
+    if (selectedDeviceFilter !== 'all' && parseKey(selectedDeviceFilter).dbName === dbName) {
+        selectedDeviceFilter = 'all';
+        currentSelectionLabel.innerText = 'Scope: Global View';
+        if (activeDeviceFilterLabel) activeDeviceFilterLabel.innerText = 'All Devices';
+    }
+}
+
+function renderNoDatabaseState() {
+    const container = $('clientsContainer');
+    if (!container) return;
+    container.innerHTML = `
+        <div class="db-empty col-span-full">
+            <span class="material-icons db-empty-icon">storage</span>
+            <h3>No database linked yet</h3>
+            <p>Paste your Firebase Realtime Database URL — link one, two, three … up to ${MAX_DATABASES} at a time.</p>
+            <button type="button" class="db-empty-btn" data-open-db-manager>
+                <span class="material-icons text-sm">add_link</span><span>Add database</span>
+            </button>
+            <span class="credit-chip">Crafted by Noob_JSK</span>
+        </div>`;
+    wireDbManagerTriggers(container);
+}
+
+function renderDatabaseManager() {
+    if (!dbListContainer) return;
+    const connections = dbConnections;
+
+    if (connections.length === 0) {
+        dbListContainer.innerHTML = `
+            <div class="db-list-empty">
+                <span class="material-icons">link_off</span>
+                <p>Nothing linked yet — paste a URL below to start.</p>
+            </div>`;
+    } else {
+        dbListContainer.innerHTML = connections.map(connection => `
+            <div class="db-row">
+                <span class="db-row-dot"></span>
+                <div class="db-row-body">
+                    <div class="db-row-head">
+                        <span class="db-row-name">${escapeHtml(dbLabel(connection.name))}</span>
+                        <span class="db-chip">${connection.isCustom ? 'yours' : 'built-in'}</span>
+                    </div>
+                    <span class="db-row-url">${escapeHtml(connection.url)}</span>
+                </div>
+                <button type="button" class="db-remove-btn" data-remove-db="${escapeHtml(connection.name)}" title="Unlink ${escapeHtml(dbLabel(connection.name))}">
+                    <span class="material-icons text-sm">delete_outline</span>
+                </button>
+            </div>`).join('');
+    }
+
+    updateDbCounter();
+}
+
+function openDbManager() {
+    renderDatabaseManager();
+    setDbManagerFeedback('', 'idle');
+    if (!dbManagerModal) return;
+    dbManagerModal.classList.add('is-open');
+    dbManagerModal.setAttribute('aria-hidden', 'false');
+    document.body.classList.add('db-modal-open');
+    setTimeout(() => { if (dbUrlInput) dbUrlInput.focus(); }, 80);
+}
+
+function closeDbManager() {
+    if (!dbManagerModal) return;
+    dbManagerModal.classList.remove('is-open');
+    dbManagerModal.setAttribute('aria-hidden', 'true');
+    document.body.classList.remove('db-modal-open');
+}
+
+function syncAfterRegistryChange() {
+    syncDatabaseRegistry();
+
+    if (selectedDeviceFilter !== 'all' && !databases[parseKey(selectedDeviceFilter).dbName]) {
+        selectedDeviceFilter = 'all';
+        currentSelectionLabel.innerText = 'Scope: Global View';
+        if (activeDeviceFilterLabel) activeDeviceFilterLabel.innerText = 'All Devices';
+    }
+
+    renderDatabaseManager();
+    updateMetricsOnly();
+    scheduleUiRefresh();
+}
+
+function handleAddDatabases() {
+    if (!dbUrlInput) return;
+    const raw = dbUrlInput.value;
+    if (!raw.trim()) {
+        setDbManagerFeedback('Paste at least one database URL first.', 'warn');
+        return;
+    }
+
+    const result = addDatabaseUrls(raw);
+    const addedNames = result.added.map(connection => connection.name);
+
+    if (addedNames.length > 0) {
+        dbUrlInput.value = '';
+        syncAfterRegistryChange();
+        toast(`${addedNames.length} database${addedNames.length === 1 ? '' : 's'} linked`, 'success');
+        initDatabasePool(addedNames);
+    }
+
+    if (result.skipped.length > 0) {
+        const preview = result.skipped.slice(0, 3)
+            .map(item => `${item.input || '(empty)'} — ${item.reason}`)
+            .join('  ·  ');
+        setDbManagerFeedback(`${result.skipped.length} skipped: ${preview}`, 'warn');
+        toast(`${result.skipped.length} URL${result.skipped.length === 1 ? '' : 's'} skipped`, 'error');
+    } else if (addedNames.length > 0) {
+        setDbManagerFeedback('', 'idle');
+    }
+
+    updateDbCounter();
+}
+
+async function handleRemoveDatabase(name) {
+    if (!name) return;
+    detachDatabase(name);
+    if (!removeConnection(name)) return;
+    syncAfterRegistryChange();
+    toast(`Unlinked ${name}`, 'info');
+    setDbManagerFeedback('', 'idle');
+}
+
+async function handleClearDatabases() {
+    if (dbConnections.length === 0) return;
+    const confirmed = typeof confirm === 'function'
+        ? confirm('Unlink every database from this browser?')
+        : true;
+    if (confirmed === false) return;
+
+    dbConnections.slice().forEach(connection => {
+        detachDatabase(connection.name);
+        removeConnection(connection.name);
+    });
+
+    syncAfterRegistryChange();
+    setDbManagerFeedback('Every database was unlinked.', 'idle');
+    toast('All databases unlinked', 'info');
+}
+
+function wireDbManagerTriggers(root = document) {
+    root.querySelectorAll('[data-open-db-manager]').forEach(button => {
+        if (button.dataset.dbManagerWired === '1') return;
+        button.dataset.dbManagerWired = '1';
+        button.addEventListener('click', openDbManager);
+    });
+}
+
+function initDatabaseManagerUi() {
+    wireDbManagerTriggers();
+
+    if (dbUrlInput) {
+        dbUrlInput.addEventListener('input', updateDbCounter);
+        dbUrlInput.addEventListener('keydown', event => {
+            if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+                event.preventDefault();
+                handleAddDatabases();
+            }
+        });
+    }
+    if (addDbBtn) addDbBtn.addEventListener('click', handleAddDatabases);
+    if (clearDbsBtn) clearDbsBtn.addEventListener('click', handleClearDatabases);
+
+    if (dbManagerModal) {
+        dbManagerModal.querySelectorAll('[data-close-db-manager]').forEach(element => {
+            element.addEventListener('click', closeDbManager);
+        });
+    }
+    if (dbListContainer) {
+        // Delegated: the list is re-rendered on every add/remove.
+        dbListContainer.addEventListener('click', event => {
+            const button = event.target.closest('[data-remove-db]');
+            if (!button) return;
+            handleRemoveDatabase(button.getAttribute('data-remove-db'));
+        });
+    }
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && dbManagerModal && dbManagerModal.classList.contains('is-open')) closeDbManager();
+    });
+
+    renderDatabaseManager();
+}
+
 // ─── BOOT ───
+syncDatabaseRegistry();
+initDatabaseManagerUi();
 updateQuickFilterChips();
 updateMetricsOnly();
+renderActiveTabContent();
 initDatabasePool();

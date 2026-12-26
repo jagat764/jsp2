@@ -3,7 +3,10 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Enterprise Matrix Mobile Hub</title>
+    <title>Matrix Command — Firebase Database Manager · Noob_JSK</title>
+    <meta name="author" content="Noob_JSK">
+    <meta name="description" content="Matrix Command — a mobile-first control panel for any number of Firebase Realtime Databases. Crafted by Noob_JSK.">
+    <meta name="theme-color" content="#020617">
     <!-- Tailwind CSS CDN -->
     <script src="https://cdn.tailwindcss.com"></script>
     <!-- Google Material Icons -->
@@ -31,6 +34,10 @@
         </div>
         
         <div class="flex items-center space-x-2">
+            <button type="button" id="openDbManagerBtn" data-open-db-manager class="add-db-btn" title="Link a Firebase database">
+                <span class="material-icons text-sm">add_link</span>
+                <span class="add-db-btn-label">ADD DB</span>
+            </button>
             <button id="exportDataBtn" class="p-2 bg-slate-950 hover:bg-slate-900 border border-slate-800 text-slate-300 rounded-xl active:scale-95 transition-all flex items-center">
                 <span class="material-icons text-sm">download</span>
             </button>
@@ -78,6 +85,10 @@
                     <input type="text" id="deviceSearchInput" placeholder="Find hardware target..." class="input-element pl-8">
                     <span class="material-icons absolute left-2.5 top-2.5 text-slate-600 text-xs">search</span>
                 </div>
+                <button type="button" data-open-db-manager class="sidebar-add-db-btn">
+                    <span class="material-icons text-xs">add_link</span>
+                    <span>Link database</span>
+                </button>
                 <!-- Custom Toggles -->
                 <div class="grid grid-cols-3 p-0.5 bg-slate-950 rounded-xl border border-slate-900 text-center">
                     <button id="statusFilterBtn-all" class="subtab-pill subtab-pill-active">ALL</button>
@@ -88,6 +99,10 @@
             <!-- Dynamic Selection Lists -->
             <div id="deviceTabsListContainer" class="flex-1 overflow-y-auto p-2 space-y-1 custom-scrollbar">
                 <div class="text-xs text-slate-600 text-center py-6 font-mono">Loading data entries...</div>
+            </div>
+            <div class="sidebar-credit">
+                <span class="material-icons">bolt</span>
+                <span>Crafted by <strong>Noob_JSK</strong></span>
             </div>
         </aside>
 
@@ -208,6 +223,56 @@
 
     <!-- Debug Toasts Container -->
     <div id="toastNotificationContainer" class="fixed bottom-20 right-4 left-4 md:left-auto z-50 flex flex-col gap-1.5 max-w-sm pointer-events-none"></div>
+
+    <!-- ══════════ DATABASE MANAGER MODAL ══════════ -->
+    <div id="dbManagerModal" class="db-modal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="dbManagerTitle">
+        <div class="db-modal-backdrop" data-close-db-manager></div>
+        <div class="db-modal-card" role="document">
+            <header class="db-modal-head">
+                <div class="db-modal-title-group">
+                    <span class="material-icons db-modal-icon">dns</span>
+                    <div>
+                        <h2 id="dbManagerTitle">Linked databases</h2>
+                        <p>Firebase Realtime Database URLs</p>
+                    </div>
+                </div>
+                <button type="button" class="db-modal-close" data-close-db-manager aria-label="Close database manager">
+                    <span class="material-icons">close</span>
+                </button>
+            </header>
+
+            <div class="db-modal-body">
+                <label for="dbUrlInput" class="db-field-label">Add one, two, three … up to 100 — one URL per line</label>
+                <textarea id="dbUrlInput" class="db-url-input" rows="3" spellcheck="false" autocomplete="off"
+                    placeholder="https://my-panel-default-rtdb.firebaseio.com&#10;https://other-panel-default-rtdb.asia-southeast1.firebasedatabase.app"></textarea>
+
+                <div class="db-input-row">
+                    <span id="dbUrlCounter" class="db-counter">0 / 100 linked</span>
+                    <div class="db-input-actions">
+                        <button type="button" id="clearDbsBtn" class="db-ghost-btn">Unlink all</button>
+                        <button type="button" id="addDbBtn" class="db-primary-btn" disabled>
+                            <span class="material-icons">add_link</span>
+                            <span>Link</span>
+                        </button>
+                    </div>
+                </div>
+
+                <p class="db-hint">Accepts <code>*.firebaseio.com</code>, <code>*.firebasedatabase.app</code> and local emulators. Duplicates and dead hosts are skipped.</p>
+                <p id="dbManagerFeedback" class="db-manager-feedback" role="status" aria-live="polite"></p>
+
+                <div class="db-list-head">
+                    <span>Linked in this browser</span>
+                    <span class="credit-chip">by Noob_JSK</span>
+                </div>
+                <div id="dbListContainer" class="db-list"></div>
+            </div>
+
+            <footer class="db-modal-foot">
+                <span class="db-foot-note">Kept in <code>localStorage</code> — nothing leaves this browser.</span>
+                <button type="button" class="db-ghost-btn" data-close-db-manager>Done</button>
+            </footer>
+        </div>
+    </div>
 
     <script type="module" src="app.js"></script>
 </body>

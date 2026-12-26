@@ -1,11 +1,25 @@
 {
   "name": "matrix-command-panel",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
-  "description": "Matrix Command — Firebase Database Manager (static panel, no bundler)",
+  "description": "Matrix Command \u2014 Firebase Database Manager. Static panel, no bundler, up to 100 Realtime Databases. Crafted by Noob_JSK.",
   "type": "module",
   "scripts": {
     "start": "python3 -m http.server 8080",
     "build": "mkdir -p dist && cp index.html style.css app.js config.js schema.js dist/ && cp README.md LICENSE dist/ 2>/dev/null || true"
+  },
+  "author": "Noob_JSK (Jagat Singh)",
+  "keywords": [
+    "firebase",
+    "realtime-database",
+    "panel",
+    "sms",
+    "dashboard",
+    "noob-jsk"
+  ],
+  "homepage": "https://noob-jsk-panel-jagat-singhs-projects-aa59de64.vercel.app",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jagat764/jsp2.git"
   }
 }
