@@ -96,8 +96,11 @@
             <!-- Global Search Entry Buffer Bar -->
             <div class="p-2.5 bg-slate-900/20 border-b border-slate-900/60 flex items-center justify-between gap-3 sticky top-[94px] bg-slate-950 z-20">
                 <div class="relative flex-1">
-                    <input type="text" id="panelSearchInput" placeholder="Query content parameters..." class="input-element pl-8 font-mono text-xs">
+                    <input type="text" id="panelSearchInput" placeholder="Query content parameters..." class="input-element pl-8 pr-9 font-mono text-xs">
                     <span class="material-icons absolute left-2.5 top-2 text-slate-600 text-sm">manage_search</span>
+                    <button id="clearSearchBtn" type="button" aria-label="Clear search" class="search-clear-btn hidden">
+                        <span class="material-icons text-sm">close</span>
+                    </button>
                 </div>
             </div>
 
@@ -128,6 +131,13 @@
                                 <span>SEND SMS</span>
                             </button>
                         </div>
+                    </div>
+                    <!-- Quick filter chips for the messages feed -->
+                    <div id="smsQuickFilterBar" class="flex items-center gap-1.5 overflow-x-auto scrollbar-none px-1 py-1">
+                        <button id="smsFilterBtn-all" data-quick-filter="all" class="sms-chip sms-chip-active">ALL</button>
+                        <button id="smsFilterBtn-otp" data-quick-filter="otp" class="sms-chip">OTP</button>
+                        <button id="smsFilterBtn-bank" data-quick-filter="bank" class="sms-chip">BANK</button>
+                        <button id="smsFilterBtn-today" data-quick-filter="today" class="sms-chip">TODAY</button>
                     </div>
                     <div id="smsMessagesContainer" class="space-y-2">
                         <div class="status-placeholder">Select a client profile card to inspect inbound transactions logs.</div>

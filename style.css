@@ -188,3 +188,110 @@
     transform: translateY(-1px);
     box-shadow: 0 4px 12px rgba(0,0,0,0.5);
 }
+
+/* ════════════════════════════════════════════════════════════
+   TEXT SELECTION — word-level long-press support (Android/WebView)
+   Tailwind's `select-all` selects the whole node; `select-text`
+   restores native word/number selection for copy & paste.
+   ════════════════════════════════════════════════════════════ */
+.select-text {
+    -webkit-user-select: text !important;
+    user-select: text !important;
+    -webkit-touch-callout: default !important;
+}
+
+/* ════════════════════════════════════════════════════════════
+   SEARCH — clear (×) button inside the global search bar
+   ════════════════════════════════════════════════════════════ */
+#panelSearchInput {
+    padding-right: 2.25rem;
+}
+.search-clear-btn {
+    position: absolute;
+    top: 50%;
+    right: 0.375rem;
+    transform: translateY(-50%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.375rem;
+    height: 1.375rem;
+    border-radius: 9999px;
+    background-color: #1e293b;
+    border: 1px solid rgba(51, 65, 85, 0.9);
+    color: #cbd5e1;
+    line-height: 1;
+    cursor: pointer;
+    transition: all 0.2s;
+}
+.search-clear-btn:hover {
+    background-color: #334155;
+    color: #f8fafc;
+}
+.search-clear-btn:active {
+    transform: translateY(-50%) scale(0.9);
+}
+.search-clear-btn.hidden {
+    display: none;
+}
+
+/* ════════════════════════════════════════════════════════════
+   MESSAGES — quick filter chips
+   ════════════════════════════════════════════════════════════ */
+.sms-chip {
+    flex-shrink: 0;
+    padding: 0.125rem 0.625rem;
+    border-radius: 9999px;
+    border: 1px solid rgba(30, 41, 59, 0.9);
+    background-color: #020617;
+    color: #64748b;
+    font-family: ui-monospace, monospace;
+    font-size: 9px;
+    font-weight: 900;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    transition: all 0.2s;
+    cursor: pointer;
+}
+.sms-chip:active {
+    transform: scale(0.95);
+}
+.sms-chip-active {
+    background-color: rgba(6, 182, 212, 0.1);
+    border-color: rgba(6, 182, 212, 0.4);
+    color: #22d3ee;
+}
+.sms-chip:hover {
+    color: #cbd5e1;
+}
+
+/* ════════════════════════════════════════════════════════════
+   MESSAGES — search match highlighting
+   ════════════════════════════════════════════════════════════ */
+mark.sms-highlight {
+    background-color: #facc15;
+    color: #0f172a;
+    border-radius: 0.25rem;
+    padding: 0 0.125rem;
+    font-weight: 700;
+    box-decoration-break: clone;
+    -webkit-box-decoration-break: clone;
+}
+
+/* ════════════════════════════════════════════════════════════
+   SCROLL ISOLATION — drawer list, backdrop overlay, tab panels
+   ════════════════════════════════════════════════════════════ */
+#deviceTabsListContainer {
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+}
+#drawerBackdropOverlay {
+    overscroll-behavior: none;
+    touch-action: none;
+}
+#tabContent-clients,
+#tabContent-messages,
+#tabContent-bots,
+#tabContent-links {
+    overscroll-behavior-y: contain;
+}

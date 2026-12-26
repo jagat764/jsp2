@@ -25,11 +25,85 @@ const firebaseConfigs = {
     pikachuPanel:   { databaseURL: "https://pikachu-panel-default-rtdb.firebaseio.com" }
 };
 
+// ─── DATABASE CONNECTION DESCRIPTORS (lazy) ───
+// Each entry keeps the original `{ name, url, app, db }` shape, but `app` and
+// `db` are lazy getters: the Firebase app is only created the first time the
+// entry is actually touched. Booting the panel no longer allocates ~20 apps
+// and WebSocket connections at once on low-RAM Android devices.
+export const dbConnections = Object.entries(firebaseConfigs).map(([name, cfg]) => {
+    let appInstance = null;
+    let dbInstance = null;
+
+    const connection = {
+        name,
+        url: cfg.databaseURL,
+        config: cfg,
+        get app() {
+            if (!appInstance) {
+                appInstance = initializeApp(cfg, name);   // unique app name per URL
+            }
+            return appInstance;
+        },
+        get db() {
+            if (!dbInstance) {
+                dbInstance = getDatabase(connection.app);
+            }
+            return dbInstance;
+        }
+    };
+
+    return connection;
+});
+
+// ─── BACKWARD-COMPATIBLE NAME MAPS ───
+// `databases[name]` and `dbLabels[name]` keep working exactly as before, but the
+// database handle is resolved lazily through the descriptor above.
 export const databases = {};
 export const dbLabels = {};
 
-for (const [name, cfg] of Object.entries(firebaseConfigs)) {
-    const app = initializeApp(cfg, name);   // unique app name per URL
-    databases[name] = getDatabase(app);
-    dbLabels[name] = name;
+for (const connection of dbConnections) {
+    dbLabels[connection.name] = connection.name;
+    Object.defineProperty(databases, connection.name, {
+        enumerable: true,
+        configurable: true,
+        get() { return connection.db; }
+    });
 }
+
+export function getConnection(name) {
+    return dbConnections.find(c => c.name === name) || null;
+}
+
+export function getDb(name) {
+    const connection = getConnection(name);
+    return connection ? connection.db : null;
+}
+
+// ─── SCHEMA HINTS (optional, per database) ───
+// Every database is auto-detected at startup (see schema.js): the panel reads the
+// root key list shallowly, then resolves the real nodes:
+//
+//   All_User/Info | All_Users/DeviceInfo | user_data | clients | devices …
+//   All_User/Sms  | All_Users/SMS        | user_sms  | messages …
+//   SimINFO / simDetails sidecars next to info-style roots
+//
+// You only need an entry here when a database needs help. All fields are optional:
+//
+//   export const dbSchemas = {
+//       // pin the layout family (1–10, see schema.js SCHEMA_DEFINITIONS)
+//       killerBoy: { schema: 6 },
+//
+//       // data lives under a base prefix (/csc5, /5, …)
+//       koya: { base: "csc5" },
+//
+//       // or pin the exact paths (skips detection entirely)
+//       mast: {
+//           base: "",
+//           clientsPath: "All_User/Info",
+//           smsPath: "All_User/Sms",
+//           botUsersPath: "All_User/bot_users",
+//           pinsPath: "pins",
+//           simPath: "All_User/SimINFO"
+//       }
+//   };
+export const dbSchemas = {};
