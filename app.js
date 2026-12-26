@@ -577,16 +577,50 @@ drawerBackdropOverlay.addEventListener('click', () => toggleDrawer(false));
 closeDrawerBtn.addEventListener('click', () => toggleDrawer(false));
 
 // ─── SIDEBAR ───
+const PRESENCE_LABELS = {
+    flag: 'status flag',
+    heartbeat: 'heartbeat',
+    stale: 'stale status',
+    marker: 'marker',
+    none: 'no status field'
+};
+
+function formatAge(ms) {
+    if (ms === null || ms === undefined || Number.isNaN(ms)) return '';
+    const minutes = Math.floor(ms / 60000);
+    if (minutes < 1) return 'just now';
+    if (minutes < 60) return `${minutes}m ago`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return `${hours}h ago`;
+    return `${Math.floor(hours / 24)}d ago`;
+}
+
+// Tooltip so an unexpected ON/OFF result is explainable at a glance.
+function describePresence(record) {
+    if (!record) return 'offline · no record';
+    const source = PRESENCE_LABELS[record._onlineSource] || 'derived';
+    const age = formatAge(record._onlineAgeMs);
+    const label = record.status === true ? 'online' : 'offline';
+    return age ? `${label} · ${source} · seen ${age}` : `${label} · ${source}`;
+}
+
+function matchesStatusFilter(isOnline) {
+    if (structuralStatusFilter === 'online') return isOnline;
+    if (structuralStatusFilter === 'offline') return !isOnline;
+    return true;
+}
+
 function generateDeviceSidebarMenu() {
     // Build composite key set
-    const devices = new Map(); // key -> { dbName, devId, online }
+    const devices = new Map(); // key -> { dbName, devId, online, presence }
     DB_NAMES.forEach(dbName => {
         Object.keys(clientsData[dbName] || {}).forEach(devId => {
             if (!isValidDeviceId(devId)) return;
             const record = clientRecord(dbName, devId);
             devices.set(makeKey(dbName, devId), {
                 dbName, devId,
-                online: !!(record && record.status === true)
+                online: !!(record && record.status === true),
+                presence: record
             });
         });
         const extras = [
@@ -598,16 +632,24 @@ function generateDeviceSidebarMenu() {
             const k = makeKey(dbName, devId);
             if (!devices.has(k)) {
                 const record = clientRecord(dbName, devId);
-                devices.set(k, { dbName, devId, online: !!(record && record.status === true) });
+                devices.set(k, {
+                    dbName, devId,
+                    online: !!(record && record.status === true),
+                    presence: record
+                });
             }
         });
     });
+
+    const visibleCount = Array.from(devices.values()).filter(d => matchesStatusFilter(d.online)).length;
+    const filterActive = structuralStatusFilter !== 'all';
+    const countLabel = filterActive ? `${visibleCount}/${devices.size}` : String(devices.size);
 
     let html = `
         <button id="deviceTabBtn-all" class="w-full text-left px-3 py-2 rounded-xl text-[10px] font-mono font-black transition-all flex items-center justify-between ${selectedDeviceFilter === 'all' ? 'bg-slate-900 text-cyan-400 border border-slate-800' : 'text-slate-500 hover:text-slate-300'}" style="margin-bottom:4px">
             <div class="flex items-center space-x-1.5">
                 <span class="material-icons text-xs">language</span>
-                <span>ALL DEVICES (${devices.size})</span>
+                <span>ALL DEVICES (${countLabel})</span>
             </div>
             <span class="material-icons text-xs">public</span>
         </button>`;
@@ -620,29 +662,47 @@ function generateDeviceSidebarMenu() {
     });
 
     Object.keys(byDb).sort().forEach(dbName => {
+        // Apply the ON/OFF filter *before* printing the group so a database with
+        // no matching devices never leaves an empty header behind.
+        const visible = byDb[dbName]
+            .filter(d => matchesStatusFilter(d.online))
+            .sort((a, b) => a.devId.localeCompare(b.devId));
+        if (visible.length === 0) return;
+
+        const total = byDb[dbName].length;
+        const groupCount = filterActive ? `${visible.length}/${total}` : `${total}`;
         html += `
-            <div class="mt-3 mb-1 px-2 text-[9px] font-mono font-black tracking-widest text-cyan-500/80 uppercase flex items-center space-x-1" title="${escapeHtml(describeLayout(layoutFor(dbName)))}">
-                <span class="material-icons text-[10px]">storage</span>
-                <span>${escapeHtml(dbLabel(dbName))}</span>
+            <div data-db-group="${escapeHtml(dbName)}" class="mt-3 mb-1 px-2 text-[9px] font-mono font-black tracking-widest text-cyan-500/80 uppercase flex items-center justify-between" title="${escapeHtml(describeLayout(layoutFor(dbName)))}">
+                <span class="flex items-center space-x-1">
+                    <span class="material-icons text-[10px]">storage</span>
+                    <span>${escapeHtml(dbLabel(dbName))}</span>
+                </span>
+                <span class="text-slate-600">${groupCount}</span>
             </div>`;
 
-        byDb[dbName]
-            .sort((a, b) => a.devId.localeCompare(b.devId))
-            .forEach(d => {
-                if (structuralStatusFilter === 'online' && !d.online) return;
-                if (structuralStatusFilter === 'offline' && d.online) return;
-                const sel = selectedDeviceFilter === d.key;
-                const safeId = d.key.replace(/[^a-zA-Z0-9]/g, '_');
-                html += `
-                    <button id="dt-${safeId}" data-device-key="${escapeHtml(d.key)}" class="device-tab-item w-full text-left px-3 py-2 rounded-lg font-mono text-xs transition-all flex items-center justify-between group ${sel ? 'bg-slate-900 text-cyan-400 border border-slate-800 font-bold' : 'text-slate-500 hover:text-slate-300'}">
-                        <div class="flex items-center space-x-1.5 overflow-hidden truncate">
-                            <span class="material-icons text-xs ${d.online ? 'text-emerald-400' : 'text-slate-700'}">cell_tower</span>
-                            <span class="truncate block">${escapeHtml(d.devId)}</span>
-                        </div>
-                        <span class="w-1 h-1 rounded-full flex-shrink-0 ${d.online ? 'bg-emerald-400' : 'bg-slate-800'}"></span>
-                    </button>`;
-            });
+        visible.forEach(d => {
+            const sel = selectedDeviceFilter === d.key;
+            const safeId = d.key.replace(/[^a-zA-Z0-9]/g, '_');
+            html += `
+                <button id="dt-${safeId}" data-device-key="${escapeHtml(d.key)}" data-online="${d.online ? '1' : '0'}" title="${escapeHtml(describePresence(d.presence))}" class="device-tab-item w-full text-left px-3 py-2 rounded-lg font-mono text-xs transition-all flex items-center justify-between group ${sel ? 'bg-slate-900 text-cyan-400 border border-slate-800 font-bold' : 'text-slate-500 hover:text-slate-300'}">
+                    <div class="flex items-center space-x-1.5 overflow-hidden truncate">
+                        <span class="material-icons text-xs ${d.online ? 'text-emerald-400' : 'text-slate-700'}">cell_tower</span>
+                        <span class="truncate block">${escapeHtml(d.devId)}</span>
+                    </div>
+                    <span class="w-1 h-1 rounded-full flex-shrink-0 ${d.online ? 'bg-emerald-400' : 'bg-slate-800'}"></span>
+                </button>`;
+        });
     });
+
+    // Always rendered (hidden unless needed) so the search box can reuse it
+    // when every row is filtered out by the query instead of the status filter.
+    const emptyReason = filterActive
+        ? (structuralStatusFilter === 'online' ? 'No device is online right now.' : 'Every device is online right now.')
+        : 'No devices discovered yet.';
+    html += `<div id="sidebarEmptyState" class="sidebar-empty-state" style="display:${visibleCount === 0 ? '' : 'none'}">
+        <span class="material-icons">${visibleCount === 0 ? 'portable_wifi_off' : 'search_off'}</span>
+        <span>${visibleCount === 0 ? escapeHtml(emptyReason) : ''}</span>
+    </div>`;
 
     deviceTabsListContainer.innerHTML = html;
 
@@ -683,9 +743,16 @@ function changeStatusFilter(mode) {
     structuralStatusFilter = mode;
     ['all','online','offline'].forEach(m => {
         const btn = $('statusFilterBtn-' + m);
-        if (btn) btn.className = m === mode ? "subtab-pill subtab-pill-active" : "subtab-pill subtab-pill-inactive";
+        if (!btn) return;
+        btn.className = m === mode ? "subtab-pill subtab-pill-active" : "subtab-pill subtab-pill-inactive";
+        btn.setAttribute('aria-pressed', m === mode ? 'true' : 'false');
     });
+
+    // The device grid obeys the same filter, so repaint both sides at once —
+    // otherwise ON/OFF only appeared to work in the drawer until the next tick.
     generateDeviceSidebarMenu();
+    renderActiveTabContent();
+    updateMetricsOnly();
 }
 
 $('statusFilterBtn-all').addEventListener('click', () => changeStatusFilter('all'));
@@ -840,6 +907,12 @@ function generateClientsView() {
         return;
     }
 
+    const filterHint = structuralStatusFilter === 'all'
+        ? 'No hardware profile matches this search.'
+        : (structuralStatusFilter === 'online'
+            ? 'No device is reporting online right now — switch the ON/OFF filter to ALL.'
+            : 'Every device is currently online — switch the ON/OFF filter to ALL.');
+
     flat.sort((a, b) => a.dbName.localeCompare(b.dbName) || a.devId.localeCompare(b.devId));
 
     let html = '';
@@ -849,10 +922,7 @@ function generateClientsView() {
         if (!item) return;
 
         const isOnline = item.status === true;
-        if (structuralStatusFilter !== 'all') {
-            if (structuralStatusFilter === 'online' && !isOnline) return;
-            if (structuralStatusFilter === 'offline' && isOnline) return;
-        }
+        if (!matchesStatusFilter(isOnline)) return;
 
         const battery = (item.battery || '0').toString().replace('%', '');
         const model = item.modelName || 'Unknown Device';
@@ -932,7 +1002,7 @@ function generateClientsView() {
             </div>`;
     });
 
-    container.innerHTML = html || `<div class="col-span-full status-placeholder">No matching devices found.</div>`;
+    container.innerHTML = html || `<div class="col-span-full status-placeholder">${filterHint}</div>`;
 
     container.querySelectorAll('.client-interactive-card').forEach(card => {
         card.addEventListener('click', function() {
@@ -1332,11 +1402,36 @@ function generateBotsView() {
 // ─── SIDEBAR SEARCH ───
 function filterSidebarDeviceList() {
     const tokens = (deviceSearchInput.value || '').toLowerCase().split(/\s+/).filter(Boolean);
+    let visible = 0;
     deviceTabsListContainer.querySelectorAll('.device-tab-item').forEach(btn => {
         const key = (btn.getAttribute('data-device-key') || '').toLowerCase();
         const matches = tokens.every(token => key.includes(token));
         btn.style.display = matches ? '' : 'none';
+        if (matches) visible++;
     });
+
+    // Group headers belong to their devices: hide a header when every device
+    // underneath it was filtered out by the search box.
+    deviceTabsListContainer.querySelectorAll('[data-db-group]').forEach(header => {
+        let sibling = header.nextElementSibling;
+        let hasVisible = false;
+        while (sibling && !sibling.hasAttribute('data-db-group')) {
+            if (sibling.classList.contains('device-tab-item') && sibling.style.display !== 'none') {
+                hasVisible = true;
+                break;
+            }
+            sibling = sibling.nextElementSibling;
+        }
+        header.style.display = hasVisible ? '' : 'none';
+    });
+
+    const emptyState = $('sidebarEmptyState');
+    if (emptyState) {
+        emptyState.style.display = visible === 0 ? '' : 'none';
+        if (visible === 0 && tokens.length > 0) {
+            emptyState.innerHTML = `<span class="material-icons">search_off</span><span>No device matches “${escapeHtml(tokens.join(' '))}”.</span>`;
+        }
+    }
 }
 
 // ─── TOAST ───

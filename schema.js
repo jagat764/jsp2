@@ -406,7 +406,94 @@ export function fullNodePath(layout, logicalNode) {
 // ─── RECORD NORMALISATION ───
 // ════════════════════════════════════════════════════════════
 const DEVICE_WRAPPERS = ['Info', 'info', 'DeviceInfo', 'deviceInfo', 'Data', 'data', 'User', 'user', 'details', 'Details'];
-const TRUE_STRINGS = new Set(['true', '1', 'yes', 'online', 'active', 'on', 'connected']);
+const TRUE_STRINGS = new Set([
+    'true', '1', 'yes', 'y', 't', 'on', 'up', 'live',
+    'online', 'active', 'connected', 'available', 'avl', 'reachable', 'green'
+]);
+
+// Online / offline resolution ────────────────────────────────────────────────
+// Panels disagree wildly about how they signal presence:
+//   • status: true            • Status: "true"      • isOnline: 1
+//   • online: "online"        • connected: "yes"    • clients/<id> = true
+//   • no flag at all, only a heartbeat (lastSeen / updatedAt / …)
+// A record also may keep a stale `status: true` after the device dies, so a
+// heartbeat that is older than ONLINE_STALE_MS wins over a truthy flag.
+export const ONLINE_STALE_MS = 30 * 60 * 1000;      // 30 minutes
+
+const STATUS_FLAG_KEYS = [
+    'status', 'Status', 'STATUS',
+    'isOnline', 'is_online', 'isonline', 'online', 'Online', 'ONLINE',
+    'isActive', 'is_active', 'active', 'Active',
+    'connected', 'Connected', 'presence', 'Presence'
+];
+
+// Only heartbeat-ish keys — never `joined` / `timestamp` / `date`, which hold a
+// registration time on many panels and would mark healthy devices as offline.
+const HEARTBEAT_KEYS = [
+    'lastSeen', 'last_seen', 'lastSeenAt', 'last_seen_at',
+    'lastOnline', 'last_online', 'lastOnlineAt',
+    'lastActive', 'last_active', 'lastActivity', 'last_activity',
+    'lastPing', 'last_ping', 'pingTime', 'ping_time',
+    'heartbeat', 'heartBeat', 'lastHeartbeat', 'last_heartbeat',
+    'updatedAt', 'updated_at', 'lastUpdate', 'last_update', 'lastSync', 'last_sync'
+];
+
+function toTimestamp(value) {
+    if (value === undefined || value === null) return null;
+    if (typeof value === 'number' && Number.isFinite(value)) {
+        return value < 1e12 ? value * 1000 : value;         // seconds → milliseconds
+    }
+    const text = String(value).trim();
+    if (!text) return null;
+    if (/^\d{10,}$/.test(text)) {
+        const numeric = Number(text);
+        return numeric < 1e12 ? numeric * 1000 : numeric;
+    }
+    const parsed = Date.parse(text.includes(' ') && !text.includes('T') ? text.replace(' ', 'T') : text);
+    return Number.isNaN(parsed) ? null : parsed;
+}
+
+// Returns { online, source, ageMs } — `source` is 'flag' | 'heartbeat' |
+// 'stale' | 'marker' | 'none', which the UI shows in the device tooltip.
+export function resolveOnlineState(record, { now = Date.now(), staleMs = ONLINE_STALE_MS } = {}) {
+    const isObject = record && typeof record === 'object' && !Array.isArray(record);
+    const source = isObject ? record : {};
+
+    // clients/<id> = true | "online" — a bare marker instead of a record.
+    if (!isObject) {
+        const markerOnline = toBoolean(record);
+        return { online: markerOnline, source: markerOnline ? 'marker' : 'none', ageMs: null };
+    }
+
+    let heartbeatAge = null;
+    for (const key of HEARTBEAT_KEYS) {
+        const stamp = toTimestamp(source[key]);
+        if (stamp !== null) {
+            heartbeatAge = Math.max(0, now - stamp);
+            break;
+        }
+    }
+
+    const flags = STATUS_FLAG_KEYS
+        .map(key => source[key])
+        .filter(value => value !== undefined && value !== null && String(value).trim() !== '')
+        .filter(value => typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean');
+
+    if (flags.length > 0) {
+        // Any flag claiming online wins, so one stale `false` cannot hide a live device.
+        const flaggedOnline = flags.some(value => toBoolean(value));
+        if (flaggedOnline && heartbeatAge !== null && heartbeatAge > staleMs) {
+            return { online: false, source: 'stale', ageMs: heartbeatAge };
+        }
+        return { online: flaggedOnline, source: 'flag', ageMs: heartbeatAge };
+    }
+
+    if (heartbeatAge !== null) {
+        return { online: heartbeatAge <= staleMs, source: 'heartbeat', ageMs: heartbeatAge };
+    }
+
+    return { online: false, source: 'none', ageMs: null };
+}
 
 function pick(record, keys) {
     for (const key of keys) {
@@ -479,7 +566,8 @@ function collectCarriers(source) {
 // Normalises any known device record shape into the flat field set the
 // dashboard already renders (status / modelName / battery / sims / …).
 export function normalizeDeviceRecord(record, sidecar = null) {
-    const base = (record && typeof record === 'object' && !Array.isArray(record)) ? record : {};
+    const isPlainRecord = !!(record && typeof record === 'object' && !Array.isArray(record));
+    const base = isPlainRecord ? record : {};
 
     const merged = {};
     DEVICE_WRAPPERS.forEach(key => {
@@ -505,12 +593,19 @@ export function normalizeDeviceRecord(record, sidecar = null) {
     const carriers = collectCarriers(merged).concat(collectCarriers(sidecar))
         .filter((value, index, list) => list.indexOf(value) === index);
 
-    const statusValue = pick(merged, ['status', 'Status', 'online', 'Online', 'isOnline', 'is_online', 'active', 'Active', 'connected']);
     const batteryValue = pick(merged, ['battery', 'batteryLevel', 'battery_level', 'bettery', 'Battery', 'batteryPct']);
+
+    // Presence is resolved from every known flag, a bare marker value (clients
+    // entries that are just `true` / `"online"`), or a heartbeat timestamp.
+    const presence = isPlainRecord
+        ? resolveOnlineState(merged)
+        : resolveOnlineState(record);
 
     return {
         ...merged,
-        status: toBoolean(statusValue),
+        status: presence.online,
+        _onlineSource: presence.source,
+        _onlineAgeMs: presence.ageMs,
         modelName: pickString(merged, ['modelName', 'model', 'deviceModel', 'deviceName', 'device_name', 'buildModel', 'Model']) || 'Unknown Device',
         battery: batteryValue === undefined ? '0' : String(batteryValue).replace('%', '').trim() || '0',
         storage: pickString(merged, ['storage', 'Storage', 'availableStorage', 'totalStorage', 'storageLeft']) || '—',
