@@ -4,7 +4,6 @@ import {
     dbSchemas,
     getConnection,
     dbConnections,
-    MAX_DATABASES,
     addDatabaseUrls,
     removeConnection
 } from "./config.js";
@@ -1663,9 +1662,8 @@ function updateDbCounter() {
     if (!dbUrlCounter) return;
     const pending = pendingDbUrls().length;
     const linked = dbConnections.length;
-    dbUrlCounter.textContent = `${linked} / ${MAX_DATABASES} linked${pending ? ` · +${pending} pending` : ''}`;
-    dbUrlCounter.classList.toggle('is-full', linked >= MAX_DATABASES);
-    if (addDbBtn) addDbBtn.disabled = pending === 0 || linked >= MAX_DATABASES;
+    dbUrlCounter.textContent = `${linked} linked${pending ? ` · +${pending} pending` : ''}`;
+    if (addDbBtn) addDbBtn.disabled = pending === 0;
 }
 
 // Drops every listener + cached record belonging to one database.
@@ -1711,7 +1709,7 @@ function renderNoDatabaseState() {
         <div class="db-empty col-span-full">
             <span class="material-icons db-empty-icon">storage</span>
             <h3>No database linked yet</h3>
-            <p>Paste your Firebase Realtime Database URL — link one, two, three … up to ${MAX_DATABASES} at a time.</p>
+            <p>Paste your Firebase Realtime Database URLs — one, two, three … as many as you need.</p>
             <button type="button" class="db-empty-btn" data-open-db-manager>
                 <span class="material-icons text-sm">add_link</span><span>Add database</span>
             </button>
@@ -1797,6 +1795,13 @@ function handleAddDatabases() {
         syncAfterRegistryChange();
         toast(`${addedNames.length} database${addedNames.length === 1 ? '' : 's'} linked`, 'success');
         initDatabasePool(addedNames);
+    }
+
+    if (addedNames.length > 0 && result.persisted === false) {
+        setDbManagerFeedback(`${addedNames.length} linked, but this browser refused to store the list (storage full or blocked) — they will be gone after a reload.`, 'warn');
+        toast('Database list could not be saved', 'error');
+        updateDbCounter();
+        return;
     }
 
     if (result.skipped.length > 0) {

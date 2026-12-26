@@ -11,13 +11,14 @@ import { getDatabase } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-
 //  front-end ("＋ Add DB" in the header) and remembered in localStorage,
 //  so the panel ships empty and only ever connects to what you give it.
 //
-//  Hard limits:
-//    • 1 … MAX_DATABASES (100) databases at any one time
+//  Rules:
+//    • no upper limit — link as many databases as you need
 //    • only http(s) URLs that look like a Firebase RTDB host
 //      (*.firebaseio.com, *.firebasedatabase.app, or a local emulator)
 //    • duplicates are rejected case-insensitively
 //
-export const MAX_DATABASES = 100;
+// Kept for backwards compatibility: there is no cap any more.
+export const MAX_DATABASES = Infinity;
 export const STORAGE_KEY = 'noobJsk.matrix.databases.v1';
 
 // ─── OPTIONAL: HARD-CODED DATABASES ───
@@ -160,24 +161,17 @@ function makeConnection({ name, url, custom = false }) {
 
 // ─── ADD / REMOVE ───
 // `input` may be a string (newline / comma / semicolon separated) or an array.
-// Returns { added, skipped, limitReached } so the UI can explain itself.
+// Returns { added, skipped } so the UI can explain itself. There is no cap.
 export function addDatabaseUrls(input, { persist = true } = {}) {
     const entries = Array.isArray(input)
         ? input
         : String(input ?? '').split(/[\r\n,;]+/);
 
-    const result = { added: [], skipped: [], limitReached: false };
+    const result = { added: [], skipped: [], limitReached: false, persisted: true };
 
     for (const entry of entries) {
         const raw = String(entry ?? '').trim();
         if (!raw) continue;
-
-        if (dbConnections.length >= MAX_DATABASES) {
-            // Keep walking the list so the UI can report the exact overflow count.
-            result.limitReached = true;
-            result.skipped.push({ input: raw, reason: `Limit of ${MAX_DATABASES} databases reached` });
-            continue;
-        }
 
         const parsed = parseDatabaseUrl(raw);
         if (parsed.error) {
@@ -199,7 +193,11 @@ export function addDatabaseUrls(input, { persist = true } = {}) {
         result.added.push(connection);
     }
 
-    if (persist && result.added.length > 0) saveCustomDatabases();
+    if (persist && result.added.length > 0) {
+        // With an unlimited list the browser quota is the only real ceiling, so
+        // report it instead of failing silently.
+        result.persisted = saveCustomDatabases();
+    }
     return result;
 }
 

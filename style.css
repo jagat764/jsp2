@@ -508,7 +508,6 @@ body.db-modal-open { overflow: hidden; }
     letter-spacing: 0.06em;
     color: #22d3ee;
 }
-.db-counter.is-full { color: #fb7185; }
 .db-input-actions { display: flex; align-items: center; gap: 0.4rem; }
 
 .db-primary-btn {
