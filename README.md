@@ -26,8 +26,10 @@ Device inventory · SMS logs · relay gateways · proxy links — all live, all 
 `Matrix Command` is plain **HTML + CSS + vanilla ES modules**. No bundler, no framework, no `npm install` — drop it on any static host and it talks straight to Firebase.
 
 - **Bring your own databases.** The panel ships empty: paste one, two, three … **as many** Firebase RTDB URLs as you like — no cap — and it connects to them. Your list is remembered in `localStorage`.
+- **Dead URLs never survive the paste.** Every pasted URL is probed first (one tiny `?shallow=true` read, 16 in parallel) and only databases that actually answer are linked — a 1800-line list of mixed live/dead hosts keeps just the live ones. **Re-check linked** prunes them again later.
+- **Instant, database by database.** Each database paints the moment *its own* first snapshot lands — nothing waits for the slowest URL, the pills/strip show `SYNC · 34/1800 DB`, and the resolved layouts are cached for 12 h so a reload attaches listeners immediately instead of re-running detection.
 - **Schema-aware.** Every database is probed once and its *own* layout is resolved (`clients` + `messages`, `All_User/Info` + `All_User/Sms`, `All_Users/DeviceInfo`, `user_data` + `user_sms`, …) — **10 layout families** supported, plus a per-database override map.
-- **Lazy by design.** Firebase apps are created only when a database is first touched; only 5 databases initialise in parallel.
+- **Lazy by design.** Firebase apps are created only when a database is first touched; initialisation runs in a bounded pool that scales from 5 up to 24 workers for big lists.
 - **SMS on demand.** Nothing streams at boot. One SMS listener at a time, `limitToLast(200)`, with an LRU of 3 devices and clean `off()` teardown when you switch.
 - **Built for cheap Androids.** Debounced DOM rebuilds that pause while you are selecting text, drawer scroll isolation, native word-level copy/paste, and a hard cap of 300 rendered message cards.
 - **Offline-tolerant detection.** REST `?shallow=true` first; if REST is blocked, an SDK `probeFirstChild` fallback takes over.
@@ -62,6 +64,8 @@ The repository contains **no hard-coded database URLs** any more — every conne
 | **Accepted** | `*.firebaseio.com`, `*.firebasedatabase.app`, and local emulators (`localhost`, `127.0.0.1`) |
 | **Forgiving** | a missing `https://`, a trailing `/`, or a copied `/.json` suffix is cleaned automatically |
 | **Rejected** | non-Firebase hosts and duplicates (case-insensitive) — with the reason shown in the dialog |
+| **Checked** | each URL is probed before linking (`/.json?shallow=true`): `200` → linked · `401/403` → linked but flagged *no read access* · `404`, `5xx`, DNS failure, 7 s timeout → **dropped** and never stored |
+| **Progress** | a live `x / y checked · n live · m dead` bar while the sweep runs, with a **Stop** button |
 | **Stored** | `localStorage → noobJsk.matrix.databases.v1` — stays in *your* browser, never uploaded |
 | **Removed** | the 🗑 button per row (listeners are `off()`-ed and cached data dropped) or **Unlink all** |
 
@@ -119,6 +123,23 @@ Registration-style fields (`joined`, `timestamp`, `date`) are deliberately *not*
 
 ---
 
+## 🩺 Liveness check & instant loading
+
+Pasting a huge list used to mean waiting on a hundred dead hosts. Now:
+
+1. **Validate** — every line is parsed, cleaned (`https://` added, `/.json` stripped, trailing `/` removed) and de-duplicated against what is already linked.
+2. **Probe** — each surviving URL gets one cheap REST read: `GET <url>/.json?shallow=true&print=silent`. 16 run at a time, 7 s each, cancelable at any moment.
+   * `200` → **live**, linked and stored.
+   * `401` / `403` → the database is real but its rules deny anonymous reads; it is linked and flagged `no read access`.
+   * `404`, `5xx`, DNS failure, timeout → **dead**: never stored, never re-tried on reload, listed in the dialog.
+3. **Show instantly** — after linking, connections are lazy descriptors and the init pool drains them with up to 24 workers. Each database renders its devices the moment *its own* snapshot arrives: the pill counts `SYNC · 34/1800 DB`, a strip above the grid shows how many databases have answered, and cards just keep appearing. Nothing waits for the slowest URL.
+4. **Reload fast** — the resolved node paths are cached per URL for 12 h (`localStorage → noobJsk.matrix.layouts.v1`), so the next boot attaches listeners immediately instead of re-running schema discovery. If a cached layout later returns no devices, it is re-detected once and the listeners re-attach automatically.
+5. **Keep it clean** — **Re-check linked** probes every linked database again and unlinks the dead ones (their listeners, cached data and cached layout go with them).
+
+Untick **“Check every URL first”** if you would rather link a list without probing (the preference is remembered). Each linked row shows the last verdict: `live` or `no read access`.
+
+---
+
 ## ⚡ Tuning constants
 
 Everything lives at the top of `app.js` / `config.js`:
@@ -126,12 +147,18 @@ Everything lives at the top of `app.js` / `config.js`:
 | Constant | Default | Meaning |
 | --- | --- | --- |
 | `ONLINE_STALE_MS` | `30 min` | heartbeat age after which a device counts as offline |
-| `INIT_CONCURRENCY` | `5` | databases initialised in parallel (queued, so any list size is fine) |
-| `INIT_TIMEOUT_MS` | `4000` | safety valve so the init pool never stalls |
+| `INIT_CONCURRENCY` | `5` | worker floor for the init pool |
+| `INIT_CONCURRENCY_MAX` | `24` | ceiling the pool scales to for big lists (`ceil(queue / 25)`, bounded) |
+| `INIT_TIMEOUT_MS` | `4000` | safety valve so one slow database cannot block progress reporting |
+| `PROBE_CONCURRENCY` | `16` | URLs probed in parallel when linking / re-checking |
+| `PROBE_TIMEOUT_MS` | `7000` | per-URL liveness ceiling before it counts as dead |
+| `LAYOUT_CACHE_TTL_MS` | `12 h` | how long a resolved schema layout is reused before detection runs again |
 | `SMS_PAGE_SIZE` | `200` | `limitToLast()` window per streamed device |
 | `MAX_CACHED_SMS_DEVICES` | `3` | LRU cap on per-device SMS caches |
 | `MAX_RENDERED_MESSAGES` | `300` | hard cap on rendered message cards |
 | `UI_REFRESH_DEBOUNCE_MS` | `150` | debounce window for full DOM rebuilds |
+| `UI_REFRESH_DEBOUNCE_LARGE_MS` | `600` | wider coalescing window while 40+ databases are still streaming in |
+| `SCAN_STRIP_MIN_DB` | `12` | show the “still streaming” strip above the grid from this many databases |
 | `SELECTION_FLUSH_DELAY_MS` | `120` | grace period after the finger is lifted |
 
 ---
@@ -142,10 +169,14 @@ The panel is exercised with a jsdom harness and stubbed Firebase SDK (kept out o
 
 | Suite | Result |
 | --- | --- |
-| Config + database manager (URL parsing, dedupe, no-cap bulk add, persistence, teardown) | **33 / 33** |
-| Add / unlink databases in the live UI (empty state, listeners attach, teardown, reload) | **36 / 36** |
+| Config + database manager (URL parsing, dedupe, no-cap bulk add, persistence, teardown) | **36 / 36** |
+| Liveness probe, batch parser, layout cache (verdicts, concurrency, cancel, TTL) | **38 / 38** |
+| Add-with-check UI (dead pruning, locked flagging, Stop, re-check, progressive render, cache repair) | **45 / 45** |
+| Add / unlink databases in the live UI (empty state, listeners attach, teardown, reload) | **41 / 41** |
+| Online / offline presence and filters | **51 / 51** |
 | Core panel regression (detection, lazy SMS, selection, drawer, filters) | **49 / 49** |
 | Same suite with REST blocked (SDK fallback path) | **5 / 5** |
+| Bulk paste at scale (one 1800-URL paste: 1500 live + 300 dead, stubbed network) | **9 / 9** |
 
 Static syntax check: `node --input-type=module -c < config.js && node --input-type=module -c < schema.js && node --input-type=module -c < app.js`.
 
@@ -156,7 +187,7 @@ Static syntax check: `node --input-type=module -c < config.js && node --input-ty
 ```
 index.html      shell, header/drawer, database-manager dialog
 style.css       dark UI, modal, database rows, credit chips
-config.js       database registry: URL validation, unlimited list, localStorage, lazy getters
+config.js       database registry: URL validation, liveness probe, unlimited list, layout cache, localStorage, lazy getters
 schema.js       layout catalogue (schemas 1–10), detection, normalisation helpers
 app.js          listeners, bounded init pool, lazy SMS, rendering, db manager UI
 vercel.json     clean URLs + MIME/security headers

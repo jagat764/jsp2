@@ -255,6 +255,17 @@
                 <textarea id="dbUrlInput" class="db-url-input" rows="3" spellcheck="false" autocomplete="off"
                     placeholder="https://my-panel-default-rtdb.firebaseio.com&#10;https://other-panel-default-rtdb.asia-southeast1.firebasedatabase.app"></textarea>
 
+                <div class="db-verify-row">
+                    <label class="db-verify-toggle" for="dbVerifyToggle">
+                        <input type="checkbox" id="dbVerifyToggle" checked>
+                        <span>Check every URL first — only live databases get linked</span>
+                    </label>
+                    <button type="button" id="checkLinkedDbsBtn" class="db-ghost-btn" title="Probe every linked database and unlink the dead ones">
+                        <span class="material-icons">network_check</span>
+                        <span>Re-check linked</span>
+                    </button>
+                </div>
+
                 <div class="db-input-row">
                     <span id="dbUrlCounter" class="db-counter">0 linked</span>
                     <div class="db-input-actions">
@@ -266,7 +277,15 @@
                     </div>
                 </div>
 
-                <p class="db-hint">Accepts <code>*.firebaseio.com</code>, <code>*.firebasedatabase.app</code> and local emulators. Duplicates and dead hosts are skipped.</p>
+                <div id="dbCheckProgress" class="db-check-progress" hidden aria-live="polite">
+                    <div class="db-progress-track"><div id="dbCheckBar" class="db-progress-bar"></div></div>
+                    <div class="db-progress-meta">
+                        <span id="dbCheckStatus">Checking…</span>
+                        <button type="button" id="dbCheckCancelBtn" class="db-ghost-btn db-progress-cancel" hidden>Stop</button>
+                    </div>
+                </div>
+
+                <p class="db-hint">Accepts <code>*.firebaseio.com</code>, <code>*.firebasedatabase.app</code> and local emulators. Every URL is probed first, so dead hosts and duplicates never reach the panel.</p>
                 <p id="dbManagerFeedback" class="db-manager-feedback" role="status" aria-live="polite"></p>
 
                 <div class="db-list-head">
