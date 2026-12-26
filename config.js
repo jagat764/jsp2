@@ -107,8 +107,8 @@ export function parseDatabaseUrl(raw) {
 // ─── CONNECTION DESCRIPTORS (lazy) ───
 // Each descriptor keeps the original `{ name, url, app, db }` shape, but `app`
 // and `db` are lazy getters: the Firebase app is only created the first time the
-// entry is actually touched. Adding 100 databases allocates zero apps until the
-// bounded init pool reaches them.
+// entry is actually touched. Linking hundreds of databases allocates zero apps
+// until the bounded init pool reaches them.
 function makeConnection({ name, url, custom = false }) {
     let appInstance = null;
     let dbInstance = null;
