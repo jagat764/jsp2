@@ -10,7 +10,7 @@
     <link rel="canonical" href="https://noob-jsk-panel.vercel.app/">
     <meta property="og:type" content="website">
     <meta property="og:title" content="Matrix Command — Firebase Database Manager">
-    <meta property="og:description" content="Mobile-first control panel for any number of Firebase Realtime Databases. Link up to 100 databases, schema-aware, lazy SMS streaming.">
+    <meta property="og:description" content="Mobile-first control panel for any number of Firebase Realtime Databases. Link unlimited databases, schema-aware, lazy SMS streaming.">
     <meta property="og:url" content="https://noob-jsk-panel.vercel.app/">
     <meta property="og:image" content="https://noob-jsk-panel.vercel.app/assets/banner.png">
     <meta name="twitter:card" content="summary_large_image">
@@ -251,12 +251,12 @@
             </header>
 
             <div class="db-modal-body">
-                <label for="dbUrlInput" class="db-field-label">Add one, two, three … up to 100 — one URL per line</label>
+                <label for="dbUrlInput" class="db-field-label">Add one, two, three … as many as you like — one URL per line</label>
                 <textarea id="dbUrlInput" class="db-url-input" rows="3" spellcheck="false" autocomplete="off"
                     placeholder="https://my-panel-default-rtdb.firebaseio.com&#10;https://other-panel-default-rtdb.asia-southeast1.firebasedatabase.app"></textarea>
 
                 <div class="db-input-row">
-                    <span id="dbUrlCounter" class="db-counter">0 / 100 linked</span>
+                    <span id="dbUrlCounter" class="db-counter">0 linked</span>
                     <div class="db-input-actions">
                         <button type="button" id="clearDbsBtn" class="db-ghost-btn">Unlink all</button>
                         <button type="button" id="addDbBtn" class="db-primary-btn" disabled>

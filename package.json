@@ -2,7 +2,7 @@
   "name": "matrix-command-panel",
   "version": "2.1.0",
   "private": true,
-  "description": "Matrix Command \u2014 Firebase Database Manager. Static panel, no bundler, up to 100 Realtime Databases. Crafted by Noob_JSK.",
+  "description": "Matrix Command \u2014 Firebase Database Manager. Static panel, no bundler, unlimited Realtime Databases. Crafted by Noob_JSK.",
   "type": "module",
   "scripts": {
     "start": "python3 -m http.server 8080",

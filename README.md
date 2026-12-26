@@ -12,7 +12,7 @@ Device inventory · SMS logs · relay gateways · proxy links — all live, all 
 [![by Noob_JSK](https://img.shields.io/badge/crafted%20by-Noob__JSK-22d3ee?style=for-the-badge&labelColor=020617)](#-credits)
 [![no build](https://img.shields.io/badge/build-none-0ea5e9?style=for-the-badge&labelColor=020617)](#-quick-start)
 [![schemas 1–10](https://img.shields.io/badge/schemas-1%E2%80%9310-8b5cf6?style=for-the-badge&labelColor=020617)](#-schema-matrix)
-[![max 100 DBs](https://img.shields.io/badge/databases-up%20to%20100-10b981?style=for-the-badge&labelColor=020617)](#-linking-your-own-databases)
+[![unlimited DBs](https://img.shields.io/badge/databases-unlimited-10b981?style=for-the-badge&labelColor=020617)](#-linking-your-own-databases)
 [![MIT](https://img.shields.io/badge/license-MIT-f59e0b?style=for-the-badge&labelColor=020617)](LICENSE)
 
 [**Live panel**](https://noob-jsk-panel.vercel.app) · [**Report an issue**](https://github.com/jagat764/jsp2/issues)
@@ -25,7 +25,7 @@ Device inventory · SMS logs · relay gateways · proxy links — all live, all 
 
 `Matrix Command` is plain **HTML + CSS + vanilla ES modules**. No bundler, no framework, no `npm install` — drop it on any static host and it talks straight to Firebase.
 
-- **Bring your own databases.** The panel ships empty: paste one, two, three … up to **100** Firebase RTDB URLs and it connects to them. Your list is remembered in `localStorage`.
+- **Bring your own databases.** The panel ships empty: paste one, two, three … **as many** Firebase RTDB URLs as you like — no cap — and it connects to them. Your list is remembered in `localStorage`.
 - **Schema-aware.** Every database is probed once and its *own* layout is resolved (`clients` + `messages`, `All_User/Info` + `All_User/Sms`, `All_Users/DeviceInfo`, `user_data` + `user_sms`, …) — **10 layout families** supported, plus a per-database override map.
 - **Lazy by design.** Firebase apps are created only when a database is first touched; only 5 databases initialise in parallel.
 - **SMS on demand.** Nothing streams at boot. One SMS listener at a time, `limitToLast(200)`, with an LRU of 3 devices and clean `off()` teardown when you switch.
@@ -57,11 +57,11 @@ The repository contains **no hard-coded database URLs** any more — every conne
 | | |
 | --- | --- |
 | **Where** | `＋ ADD DB` in the header, `Link database` in the drawer, or the empty-state button |
-| **How many** | one, two, three … up to **100** at a time (the running total is capped at 100) |
+| **How many** | one, two, three … **as many as you need** — there is no upper limit |
 | **Input** | one URL per line — paste a hundred at once if you like |
 | **Accepted** | `*.firebaseio.com`, `*.firebasedatabase.app`, and local emulators (`localhost`, `127.0.0.1`) |
 | **Forgiving** | a missing `https://`, a trailing `/`, or a copied `/.json` suffix is cleaned automatically |
-| **Rejected** | non-Firebase hosts, duplicates (case-insensitive), anything past the 100 cap — with the reason shown in the dialog |
+| **Rejected** | non-Firebase hosts and duplicates (case-insensitive) — with the reason shown in the dialog |
 | **Stored** | `localStorage → noobJsk.matrix.databases.v1` — stays in *your* browser, never uploaded |
 | **Removed** | the 🗑 button per row (listeners are `off()`-ed and cached data dropped) or **Unlink all** |
 
@@ -125,9 +125,8 @@ Everything lives at the top of `app.js` / `config.js`:
 
 | Constant | Default | Meaning |
 | --- | --- | --- |
-| `MAX_DATABASES` | `100` | hard cap on linked databases |
 | `ONLINE_STALE_MS` | `30 min` | heartbeat age after which a device counts as offline |
-| `INIT_CONCURRENCY` | `5` | databases initialised in parallel |
+| `INIT_CONCURRENCY` | `5` | databases initialised in parallel (queued, so any list size is fine) |
 | `INIT_TIMEOUT_MS` | `4000` | safety valve so the init pool never stalls |
 | `SMS_PAGE_SIZE` | `200` | `limitToLast()` window per streamed device |
 | `MAX_CACHED_SMS_DEVICES` | `3` | LRU cap on per-device SMS caches |
@@ -143,7 +142,7 @@ The panel is exercised with a jsdom harness and stubbed Firebase SDK (kept out o
 
 | Suite | Result |
 | --- | --- |
-| Config + database manager (URL parsing, dedupe, 100 cap, persistence, teardown) | **33 / 33** |
+| Config + database manager (URL parsing, dedupe, no-cap bulk add, persistence, teardown) | **33 / 33** |
 | Add / unlink databases in the live UI (empty state, listeners attach, teardown, reload) | **36 / 36** |
 | Core panel regression (detection, lazy SMS, selection, drawer, filters) | **49 / 49** |
 | Same suite with REST blocked (SDK fallback path) | **5 / 5** |
@@ -157,7 +156,7 @@ Static syntax check: `node --input-type=module -c < config.js && node --input-ty
 ```
 index.html      shell, header/drawer, database-manager dialog
 style.css       dark UI, modal, database rows, credit chips
-config.js       database registry: URL validation, 1–100 cap, localStorage, lazy getters
+config.js       database registry: URL validation, unlimited list, localStorage, lazy getters
 schema.js       layout catalogue (schemas 1–10), detection, normalisation helpers
 app.js          listeners, bounded init pool, lazy SMS, rendering, db manager UI
 vercel.json     clean URLs + MIME/security headers
