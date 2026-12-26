@@ -185,6 +185,26 @@ This project inherits the team's **Vercel Authentication** protection (`all_exce
 
 No environment variables are required — database URLs live in `config.js`.
 
+### Public mirror (no login)
+
+The Vercel URL is behind team authentication, so a login-free mirror is served straight from this repository by a static CDN (no build, no server, same files):
+
+| Mirror | URL |
+| --- | --- |
+| statically.io | <https://cdn.statically.io/gh/jagat764/jsp2/arena/5d63cb72-jsp2/index.html> |
+| jsDelivr | <https://cdn.jsdelivr.net/gh/jagat764/jsp2@arena/5d63cb72-jsp2/index.html> |
+
+Both resolve `style.css`, `config.js`, `schema.js` and `app.js` relative to the same directory, so the panel behaves exactly like the Vercel copy. They follow the branch, so a `git push` updates them within a minute (CDN cache may hold a given file a little longer).
+
+### GitHub Pages (optional, one click)
+
+The GitHub App that maintains this branch cannot enable Pages (`403 Resource not accessible by integration`), so it needs a single manual step:
+
+1. **Settings → Pages → Build and deployment → Source: Deploy from a branch**
+2. Branch **`arena/5d63cb72-jsp2`**, folder **`/` (root)** → **Save**
+
+The site then lives at <https://jagat764.github.io/jsp2/> (`.nojekyll` is already committed, so files are served verbatim).
+
 ---
 
 ## Tuning constants
