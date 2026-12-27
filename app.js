@@ -34,6 +34,13 @@ const LARGE_POOL_THRESHOLD = 40;         // above this a list counts as "large"
 const UI_REFRESH_DEBOUNCE_MS = 150;      // debounce window for full DOM rebuilds
 const UI_REFRESH_DEBOUNCE_LARGE_MS = 600; // longer coalescing while 40+ databases are loading
 const SCAN_STRIP_MIN_DB = 12;            // show the "still scanning" strip above this many databases
+const LIVE_STREAM_LIMIT = 24;            // at or below this many databases everything streams live
+const MAX_LIVE_STREAMS = 24;             // big lists keep at most this many sockets open
+const SNAPSHOT_CONCURRENCY = 10;         // REST snapshots in flight while loading a big list
+const SNAPSHOT_TIMEOUT_MS = 12000;       // per-database REST ceiling
+const METRICS_THROTTLE_MS = 200;         // coalescing window for the counter refresh
+const MAX_RENDERED_DEVICE_CARDS = 1200;  // grid cap — thousands of cards freeze any phone
+const MAX_RENDERED_DEVICE_ROWS = 1200;   // sidebar cap
 const SMS_PAGE_SIZE = 200;               // limitToLast() window for lazy SMS loads
 const MAX_CACHED_SMS_DEVICES = 3;        // LRU cap for per-device SMS caches
 const MAX_RENDERED_MESSAGES = 300;       // hard cap on rendered message cards
@@ -60,6 +67,17 @@ const smsState = {};                    // composite key -> { status, path, erro
 const loadedDbs = new Set();            // databases that delivered a clients snapshot
 const settledDbs = new Set();           // databases whose first answer arrived (data, error or timeout)
 const layoutRevalidated = new Set();    // databases allowed one stale-cache re-detection
+
+// Big-list mode: a browser cannot hold a socket per database once the list runs
+// into the hundreds, so cold databases are loaded with one REST snapshot and only
+// a small, focused set keeps a realtime listener.
+const liveStreams = new Set();          // databases holding a persistent socket
+let liveOrder = [];                     // promotion order — the oldest is demoted first
+let poolEpoch = 0;                      // only the newest pool may choose the live window
+const snapshotAt = {};                  // dbName -> ms of the last REST snapshot
+const recordRev = {};                   // dbName -> bumped whenever its raw data changes
+const normalizedCache = new Map();      // "db::dev" -> { rev, value }
+let metricsTimer = null;                // trailing timer for scheduleMetricsUpdate()
 
 // Schema layer: every database is probed once and its real node paths are cached.
 const dbLayout = {};                    // dbName -> resolved layout (clients/sms/bot_users/pins)
@@ -396,11 +414,33 @@ function rawClientRecord(dbName, devId) {
 // Normalised record — merges the SimINFO sidecar and maps every known
 // schema variant (Info, DeviceInfo, Data, Sim1, …) onto the flat fields
 // the dashboard already renders.
+// Normalising every record on every repaint is what made big lists crawl:
+// the grid, the sidebar and the counters all walk the same devices. Cache the
+// result per database revision instead.
+function bumpRecordRev(dbName) {
+    recordRev[dbName] = (recordRev[dbName] || 0) + 1;
+}
+
+function forgetRecordCache(dbName) {
+    const prefix = `${dbName}${KEY_SEP}`;
+    Array.from(normalizedCache.keys()).forEach(key => {
+        if (key.startsWith(prefix)) normalizedCache.delete(key);
+    });
+}
+
 function clientRecord(dbName, devId) {
+    const rev = recordRev[dbName] || 0;
+    const cacheKey = `${dbName}${KEY_SEP}${devId}`;
+    const hit = normalizedCache.get(cacheKey);
+    if (hit && hit.rev === rev) return hit.value;
+
     const raw = rawClientRecord(dbName, devId);
     const sidecar = (simsSidecar[dbName] || {})[devId] || null;
     if (!raw && !sidecar) return null;
-    return normalizeDeviceRecord(raw || {}, sidecar);
+
+    const value = normalizeDeviceRecord(raw || {}, sidecar);
+    normalizedCache.set(cacheKey, { rev, value });
+    return value;
 }
 
 // ════════════════════════════════════
@@ -447,7 +487,7 @@ function revalidateCachedLayout(dbName) {
     if (layoutRevalidated.has(dbName)) return;
     layoutRevalidated.add(dbName);
     const databaseUrl = databaseUrlFor(dbName);
-    console.info(`[schema] ${dbName}: cached layout returned no devices — re-detecting`);
+    console.debug(`[schema] ${dbName}: cached layout returned no devices — re-detecting`);
 
     Promise.resolve()
         .then(() => detectDatabaseLayout({
@@ -459,7 +499,7 @@ function revalidateCachedLayout(dbName) {
             if (!fresh || !databases[dbName]) return;
             writeCachedLayout(databaseUrl, fresh);
             if (layoutSignature(dbLayout[dbName]) === layoutSignature(fresh)) return;
-            console.info(`[schema] ${dbName}: corrected to ${describeLayout(fresh)} (${fresh.source})`);
+            console.debug(`[schema] ${dbName}: corrected to ${describeLayout(fresh)} (${fresh.source})`);
             applyLayout(dbName, fresh);
             detachDbListeners(dbName);
             attachDatabaseListeners(dbName).catch(() => {});
@@ -467,6 +507,204 @@ function revalidateCachedLayout(dbName) {
         .catch(error => {
             console.warn(`[${dbName}] layout re-check failed:`, error && error.message ? error.message : error);
         });
+}
+
+// ════════════════════════════════════
+// ─── DATA LOADING (big lists included) ───
+// ════════════════════════════════════
+// Two modes:
+//   • ≤ LIVE_STREAM_LIMIT databases → every one of them streams live (classic).
+//   • more than that → each database is read once over REST (no socket, no
+//     Firebase app) and only the focused/most populated ones keep a listener.
+//     A browser cannot hold thousands of WebSockets: that is what stalled the
+//     panel half way through the list.
+function bigListMode() {
+    return DB_NAMES.length > LIVE_STREAM_LIMIT;
+}
+
+// How many databases currently hold a realtime socket (all of them on a small list).
+function liveStreamCount() {
+    return bigListMode() ? liveStreams.size : dbListenerHandles.size;
+}
+
+// One REST read of a whole node. Always settles (watchdog), never throws.
+async function restSnapshot(databaseUrl, path, { timeoutMs = SNAPSHOT_TIMEOUT_MS } = {}) {
+    const base = String(databaseUrl || '').trim().replace(/\/+$/, '');
+    if (!base) return { ok: false, reason: 'no url' };
+    if (typeof fetch !== 'function') return { ok: false, reason: 'fetch unavailable' };
+
+    const clean = String(path || '').replace(/^\/+|\/+$/g, '');
+    const endpoint = clean ? `${base}/${clean}.json` : `${base}/.json`;
+
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    let timer = null;
+    const watchdog = new Promise((resolve, reject) => {
+        timer = setTimeout(() => {
+            if (controller) controller.abort();
+            reject(Object.assign(new Error('snapshot timeout'), { name: 'AbortError' }));
+        }, Math.max(1000, timeoutMs));
+    });
+
+    try {
+        const response = await Promise.race([
+            fetch(endpoint, {
+                cache: 'no-store',
+                headers: { Accept: 'application/json' },
+                signal: controller ? controller.signal : undefined
+            }),
+            watchdog
+        ]);
+        const status = response && typeof response.status === 'number' ? response.status : 0;
+        if (!response || !response.ok) {
+            return { ok: false, status, reason: status ? `HTTP ${status}` : 'no response' };
+        }
+        const value = await response.json();
+        return { ok: true, value };
+    } catch (error) {
+        const aborted = error && error.name === 'AbortError';
+        return { ok: false, status: 0, reason: aborted ? 'timeout' : 'unreachable' };
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
+}
+
+// Loads one database without creating a Firebase app or opening a socket.
+async function snapshotDatabase(dbName) {
+    if (!databases[dbName]) return false;
+    const databaseUrl = databaseUrlFor(dbName);
+    if (!databaseUrl) { settledDbs.add(dbName); return false; }
+
+    let layout = dbLayout[dbName] || readCachedLayout(databaseUrl);
+    if (!layout) {
+        try {
+            // `db: null` keeps this REST-only: no SDK app, no WebSocket.
+            layout = await detectDatabaseLayout({
+                databaseUrl,
+                db: null,
+                hint: (dbSchemas && dbSchemas[dbName]) || null
+            });
+        } catch (error) {
+            layout = null;
+        }
+        if (layout) writeCachedLayout(databaseUrl, layout);
+    }
+    if (!databases[dbName]) return false;      // unlinked mid-flight
+
+    if (layout) {
+        applyLayout(dbName, layout);
+    } else {
+        // REST blocked or unreadable — the database still settles so the sweep
+        // never stalls; selecting one promotes it to a live SDK stream.
+        settledDbs.add(dbName);
+        snapshotAt[dbName] = Date.now();
+        scheduleUiRefresh();
+        return false;
+    }
+
+    let gotData = false;
+
+    if (layout.clientsPath) {
+        const clients = await restSnapshot(databaseUrl, joinPath(layout.base, layout.clientsPath));
+        if (clients.ok) {
+            clientsData[dbName] = clients.value || {};
+            bumpRecordRev(dbName);
+            isClientsLoaded = true;
+            loadedDbs.add(dbName);
+            gotData = true;
+        }
+        const botsPath = layout.botUsersPath ? joinPath(layout.base, layout.botUsersPath) : 'bot_users';
+        const bots = await restSnapshot(databaseUrl, botsPath, { timeoutMs: SNAPSHOT_TIMEOUT_MS / 2 });
+        if (bots.ok) botUsersData[dbName] = bots.value || {};
+
+        // SimINFO / simDetails sidecar — without it the phone numbers and
+        // carriers of info-style databases stay empty in snapshot mode.
+        if (layout.simPath) {
+            const sim = await restSnapshot(databaseUrl, joinPath(layout.base, layout.simPath), { timeoutMs: SNAPSHOT_TIMEOUT_MS / 2 });
+            if (sim.ok) {
+                simsSidecar[dbName] = sim.value || {};
+                bumpRecordRev(dbName);
+            }
+        }
+    }
+
+    if (!databases[dbName]) return false;
+
+    settledDbs.add(dbName);
+    snapshotAt[dbName] = Date.now();
+    scheduleMetricsUpdate();
+    scheduleUiRefresh();
+    return gotData;
+}
+
+// ─── LIVE WINDOW ───
+function authoredFocusDb() {
+    return selectedDeviceFilter !== 'all' ? parseKey(selectedDeviceFilter).dbName : null;
+}
+
+function demoteLiveStream(dbName) {
+    if (!liveStreams.has(dbName)) return false;
+    detachDbListeners(dbName);
+    liveStreams.delete(dbName);
+    liveOrder = liveOrder.filter(name => name !== dbName);
+    return true;
+}
+
+// The socket budget is a hard cap: promoting pushes the oldest non-focused
+// stream out rather than growing without bound.
+function promoteLiveStream(dbName) {
+    if (!databases[dbName] || liveStreams.has(dbName)) return false;
+    while (liveStreams.size >= MAX_LIVE_STREAMS) {
+        const focus = authoredFocusDb();
+        const victim = liveOrder.find(name => name !== dbName && name !== focus);
+        if (!victim) break;
+        demoteLiveStream(victim);
+    }
+    if (liveStreams.size >= MAX_LIVE_STREAMS) return false;
+    liveStreams.add(dbName);
+    liveOrder.push(dbName);
+    attachDatabaseListeners(dbName).catch(() => {});
+    return true;
+}
+
+// After a big-list sweep: keep the focused database plus the busiest ones live.
+function promoteBusiestDatabases() {
+    if (!bigListMode()) return;
+    const focus = authoredFocusDb();
+
+    const ranked = DB_NAMES
+        .filter(name => databases[name])
+        .map(name => ({ name, devices: Object.keys(clientsData[name] || {}).length }))
+        .sort((a, b) => b.devices - a.devices || a.name.localeCompare(b.name));
+
+    // A newer, busier database must be able to displace one that an earlier
+    // (smaller) sweep put in the window — otherwise the good ones never get a
+    // socket once the budget is full.
+    const best = ranked.find(entry => entry.name !== focus);
+    if (best && !liveStreams.has(best.name)) {
+        Array.from(liveStreams).forEach(name => {
+            if (name !== focus) demoteLiveStream(name);
+        });
+    }
+
+    if (focus) promoteLiveStream(focus);
+    for (const entry of ranked) {
+        if (liveStreams.size >= MAX_LIVE_STREAMS) break;
+        promoteLiveStream(entry.name);
+    }
+}
+
+// Re-reads every database that is not already streaming (the pill click).
+async function refreshSnapshots() {
+    const targets = DB_NAMES.filter(name => databases[name] && !dbListenerHandles.has(name));
+    if (targets.length === 0) {
+        if (DB_NAMES.length === 0) toast('Link a database first', 'error');
+        else toast('Every database is already streaming live', 'info');
+        return;
+    }
+    targets.forEach(name => settledDbs.delete(name));
+    toast(`Refreshing ${targets.length} database${targets.length === 1 ? '' : 's'}…`, 'info');
+    await initDatabasePool(targets);
+    toast('Snapshot refreshed', 'success');
 }
 
 async function attachDatabaseListeners(dbName) {
@@ -482,19 +720,18 @@ async function attachDatabaseListeners(dbName) {
     const db = databases[dbName];
     const databaseUrl = databaseUrlFor(dbName);
 
-    // ── FAST PATH ──
-    // The layout resolved on an earlier visit is reused (12h), so the first
-    // snapshot arrives after one round-trip instead of after a discovery sweep.
-    // On a 1800-URL list that is the difference between "instant" and "minutes".
-    let layout = readCachedLayout(databaseUrl);
-    let fromCache = false;
+    // ── LAYOUT ──
+    // A layout already resolved in this session (or cached on an earlier visit)
+    // lets the first snapshot land after one round-trip instead of after a
+    // discovery sweep. On a 1800-URL list that is the difference between
+    // "instant" and "minutes".
+    let layout = dbLayout[dbName] || readCachedLayout(databaseUrl);
+    let fromCache = !!layout;
 
     if (layout) {
-        fromCache = true;
         applyLayout(dbName, layout);
-        console.info(`[schema] ${dbName}: ${describeLayout(layout)} (cache)`);
+        console.debug(`[schema] ${dbName}: ${describeLayout(layout)} (cache)`);
     } else {
-        // Resolve this database's real layout (All_User/Info, user_data, /clients, …).
         try {
             layout = await detectDatabaseLayout({
                 databaseUrl,
@@ -507,7 +744,7 @@ async function attachDatabaseListeners(dbName) {
         if (layout) {
             applyLayout(dbName, layout);
             writeCachedLayout(databaseUrl, layout);
-            console.info(`[schema] ${dbName}: ${describeLayout(layout)} (${layout.source})`);
+            console.debug(`[schema] ${dbName}: ${describeLayout(layout)} (${layout.source})`);
         }
     }
 
@@ -548,12 +785,13 @@ async function attachDatabaseListeners(dbName) {
                 // the other URLs still in the queue never hold it back.
                 const value = snapshot.val() || {};
                 clientsData[dbName] = value;
+                bumpRecordRev(dbName);
                 isClientsLoaded = true;
                 loadedDbs.add(dbName);
                 settle();
                 // A later snapshot (or a re-attach after a stale-layout repair) must
                 // still repaint — `settle()` short-circuits once progress is recorded.
-                updateMetricsOnly();
+                scheduleMetricsUpdate();
                 scheduleUiRefresh();
                 if (fromCache && countEntries(value) === 0) revalidateCachedLayout(dbName);
             }, error => {
@@ -573,13 +811,14 @@ async function attachDatabaseListeners(dbName) {
             const simPath = joinPath(layout.base, layout.simPath);
             track(onValue(ref(db, `/${simPath}`), snapshot => {
                 simsSidecar[dbName] = snapshot.val() || {};
+                bumpRecordRev(dbName);
                 scheduleUiRefresh();
             }, softError(simPath)));
         }
 
         track(onValue(ref(db, `/${fullNodePath(layout, 'bot_users')}`), snapshot => {
             botUsersData[dbName] = snapshot.val() || {};
-            updateMetricsOnly();
+            scheduleMetricsUpdate();
             scheduleUiRefresh();
         }, softError('bot_users')));
 
@@ -593,27 +832,50 @@ async function attachDatabaseListeners(dbName) {
 }
 
 async function initDatabasePool(names = DB_NAMES) {
-    const queue = [...names].filter(name => databases[name] && !dbListenerHandles.has(name));
+    const epoch = ++poolEpoch;
+    const queue = [...names].filter(name => databases[name] && !dbListenerHandles.has(name) && !settledDbs.has(name));
     if (queue.length === 0) {
         scheduleUiRefresh();
         return;
     }
 
-    // Big lists get more workers: 1800 URLs drained five at a time would take a
-    // lifetime. Small lists keep the gentle default so a phone is not flooded.
-    const workerCount = Math.max(1, Math.min(
-        INIT_CONCURRENCY_MAX,
-        Math.max(INIT_CONCURRENCY, Math.ceil(queue.length / 25)),
-        queue.length
-    ));
+    // Small list → classic always-live streaming.
+    if (!bigListMode()) {
+        const workerCount = Math.max(1, Math.min(
+            INIT_CONCURRENCY_MAX,
+            Math.max(INIT_CONCURRENCY, Math.ceil(queue.length / 25)),
+            queue.length
+        ));
 
+        const worker = async () => {
+            while (queue.length > 0) {
+                const dbName = queue.shift();
+                try {
+                    await attachDatabaseListeners(dbName);
+                } catch (error) {
+                    console.warn(`[${dbName}] init failed:`, describeFirebaseError(error));
+                    settledDbs.add(dbName);
+                }
+            }
+        };
+
+        updateMetricsOnly();
+        await Promise.all(Array.from({ length: workerCount }, worker));
+        updateMetricsOnly();
+        scheduleUiRefresh();
+        return;
+    }
+
+    // Big list → bounded REST snapshots. No socket is opened per database, so
+    // the browser is never asked to hold thousands of connections at once.
+    const workerCount = Math.max(1, Math.min(SNAPSHOT_CONCURRENCY, queue.length));
     const worker = async () => {
         while (queue.length > 0) {
             const dbName = queue.shift();
             try {
-                await attachDatabaseListeners(dbName);
+                await snapshotDatabase(dbName);
             } catch (error) {
-                console.warn(`[${dbName}] init failed:`, describeFirebaseError(error));
+                console.warn(`[${dbName}] snapshot failed:`, error && error.message ? error.message : error);
                 settledDbs.add(dbName);
             }
         }
@@ -623,6 +885,8 @@ async function initDatabasePool(names = DB_NAMES) {
     await Promise.all(Array.from({ length: workerCount }, worker));
     updateMetricsOnly();
     scheduleUiRefresh();
+    // A slower, older sweep must not steal the live window back from a newer one.
+    if (epoch === poolEpoch) promoteBusiestDatabases();
 }
 
 // ─── METRICS ───
@@ -634,20 +898,42 @@ function scannedCount() {
     return count;
 }
 
+// Counters are cheap now (records are cached), but a big sweep fires hundreds of
+// data events — coalesce them instead of recalculating per event.
+function scheduleMetricsUpdate() {
+    if (metricsTimer) return;
+    metricsTimer = setTimeout(() => {
+        metricsTimer = null;
+        updateMetricsOnly();
+    }, METRICS_THROTTLE_MS);
+}
+
 function updateMetricsOnly() {
     const total = DB_NAMES.length;
     const scanned = scannedCount();
+    const live = liveStreamCount();
     if (connectionUiStatus) {
         if (total === 0) {
             connectionUiStatus.innerHTML = `<span class="w-1 h-1 rounded-full bg-slate-600"></span><span>NO DATABASE</span>`;
+            connectionUiStatus.title = '';
         } else if (scanned < total) {
-            // Streaming: the panel is usable right now, more databases are landing.
+            // Loading: the panel is usable right now, more databases are landing.
             connectionUiStatus.innerHTML = `<span class="w-1 h-1 rounded-full bg-amber-400 animate-pulse"></span><span>SYNC · ${scanned}/${total} DB</span>`;
-        } else if (loadedDbs.size > 0) {
+            connectionUiStatus.title = `Loading ${scanned} of ${total} databases — tap to refresh`;
+        } else if (loadedDbs.size > 0 && live >= total) {
             connectionUiStatus.innerHTML = `<span class="w-1 h-1 rounded-full bg-cyan-400"></span><span>LIVE SYNC · ${total} DB</span>`;
+            connectionUiStatus.title = `All ${total} databases are streaming live`;
+        } else if (loadedDbs.size > 0 && live > 0) {
+            connectionUiStatus.innerHTML = `<span class="w-1 h-1 rounded-full bg-cyan-400"></span><span>${live} LIVE · ${total} DB</span>`;
+            connectionUiStatus.title = `${live} database${live === 1 ? '' : 's'} streaming live, ${total - live} loaded as snapshots — tap to refresh`;
+        } else if (loadedDbs.size > 0) {
+            connectionUiStatus.innerHTML = `<span class="w-1 h-1 rounded-full bg-amber-400"></span><span>SNAPSHOT · ${total} DB</span>`;
+            connectionUiStatus.title = `${total} databases loaded as snapshots — tap to refresh`;
         } else {
             connectionUiStatus.innerHTML = `<span class="w-1 h-1 rounded-full bg-rose-400"></span><span>NO LIVE DATA · ${total} DB</span>`;
+            connectionUiStatus.title = '';
         }
+        connectionUiStatus.classList.toggle('is-clickable', total > 0);
     }
     calculateDashboardMetrics();
     calculateBotCount();
@@ -785,6 +1071,9 @@ function generateDeviceSidebarMenu() {
         byDb[v.dbName].push({ key: k, ...v });
     });
 
+    let renderedRows = 0;
+    let cappedRows = 0;
+
     Object.keys(byDb).sort().forEach(dbName => {
         // Apply the ON/OFF filter *before* printing the group so a database with
         // no matching devices never leaves an empty header behind.
@@ -792,6 +1081,10 @@ function generateDeviceSidebarMenu() {
             .filter(d => matchesStatusFilter(d.online))
             .sort((a, b) => a.devId.localeCompare(b.devId));
         if (visible.length === 0) return;
+
+        // Thousands of buttons would lock the browser up; render a window and
+        // tell the user to narrow it down instead.
+        if (renderedRows >= MAX_RENDERED_DEVICE_ROWS) { cappedRows += visible.length; return; }
 
         const total = byDb[dbName].length;
         const groupCount = filterActive ? `${visible.length}/${total}` : `${total}`;
@@ -805,6 +1098,8 @@ function generateDeviceSidebarMenu() {
             </div>`;
 
         visible.forEach(d => {
+            if (renderedRows >= MAX_RENDERED_DEVICE_ROWS) { cappedRows += 1; return; }
+            renderedRows += 1;
             const sel = selectedDeviceFilter === d.key;
             const safeId = d.key.replace(/[^a-zA-Z0-9]/g, '_');
             html += `
@@ -817,6 +1112,10 @@ function generateDeviceSidebarMenu() {
                 </button>`;
         });
     });
+
+    if (cappedRows > 0) {
+        html += `<div class="sidebar-cap-note">+${cappedRows} more device${cappedRows === 1 ? '' : 's'} — search or the ON/OFF pills to narrow</div>`;
+    }
 
     // Always rendered (hidden unless needed) so the search box can reuse it
     // when every row is filtered out by the query instead of the status filter.
@@ -854,6 +1153,16 @@ function changeDeviceFilter(key) {
 
     const smsSendBtn = document.getElementById('triggerSmsSendBtn');
     if (smsSendBtn) smsSendBtn.classList.toggle('hidden', key === 'all');
+
+    // Big lists: the database behind the selected device always gets a realtime
+    // stream (an older one is demoted to keep the socket budget).
+    if (key !== 'all') {
+        const { dbName } = parseKey(key);
+        if (bigListMode()) {
+            promoteLiveStream(dbName);
+            if (!settledDbs.has(dbName)) snapshotDatabase(dbName).catch(() => {});
+        }
+    }
 
     // Lazy SMS: swap the single active listener to the newly selected device.
     syncSmsSubscription();
@@ -1046,6 +1355,8 @@ function generateClientsView() {
     flat.sort((a, b) => a.dbName.localeCompare(b.dbName) || a.devId.localeCompare(b.devId));
 
     let html = '';
+    let renderedCards = 0;
+    let cappedOut = false;
 
     // Large lists: tell the user data is already usable and more is coming —
     // nothing waits for the slowest URL.
@@ -1063,6 +1374,7 @@ function generateClientsView() {
     }
 
     flat.forEach(({ dbName, devId, key }) => {
+        if (cappedOut) return;
         if (selectedDeviceFilter !== 'all' && selectedDeviceFilter !== key) return;
         const item = clientRecord(dbName, devId);
         if (!item) return;
@@ -1090,6 +1402,9 @@ function generateClientsView() {
 
         const searchBlob = `${dbName} ${devId} ${model} ${providerDisplay} ${(phoneNumbers || []).join(' ')}`.toLowerCase();
         if (tokens.length > 0 && !tokens.every(token => searchBlob.includes(token))) return;
+
+        if (renderedCards >= MAX_RENDERED_DEVICE_CARDS) { cappedOut = true; return; }
+        renderedCards += 1;
 
         html += `
             <div data-id="${escapeHtml(key)}" class="client-interactive-card bg-slate-900/40 p-3 rounded-xl border ${isOnline ? 'live-glow-active border-emerald-500/20' : 'border-slate-900'} shadow flex flex-col space-y-2.5 cursor-pointer" data-search-blob="${escapeHtml(searchBlob)}">
@@ -1147,6 +1462,12 @@ function generateClientsView() {
                 </div>
             </div>`;
     });
+
+    if (cappedOut) {
+        html += `<div class="col-span-full render-cap-note">
+            Showing the first ${renderedCards} of ${flat.length} devices — use search or the ON/OFF pills to narrow the list.
+        </div>`;
+    }
 
     container.innerHTML = html || `<div class="col-span-full status-placeholder">${filterHint}</div>`;
 
@@ -1909,6 +2230,11 @@ function detachDatabase(dbName) {
     if (removedUrl) delete dbHealth[removedUrl];
     layoutRevalidated.delete(dbName);
     settledDbs.delete(dbName);
+    liveStreams.delete(dbName);
+    liveOrder = liveOrder.filter(name => name !== dbName);
+    delete snapshotAt[dbName];
+    delete recordRev[dbName];
+    forgetRecordCache(dbName);
     delete dbLayout[dbName];
     delete simsSidecar[dbName];
     delete smsOnlyDevices[dbName];
@@ -2246,6 +2572,10 @@ function initDatabaseManagerUi() {
     });
 
     renderDatabaseManager();
+}
+
+if (connectionUiStatus) {
+    connectionUiStatus.addEventListener('click', () => { refreshSnapshots(); });
 }
 
 // ─── BOOT ───

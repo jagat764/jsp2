@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/banner.png" alt="Matrix Command — Firebase Database Manager by Noob_JSK" width="100%">
+<img src="assets/banner.png" alt="Noob_JSK Panel — Firebase Database Manager by Noob_JSK" width="100%">
 
 <br>
 
@@ -23,11 +23,12 @@ Device inventory · SMS logs · relay gateways · proxy links — all live, all 
 
 ## ✨ What it does
 
-`Matrix Command` is plain **HTML + CSS + vanilla ES modules**. No bundler, no framework, no `npm install` — drop it on any static host and it talks straight to Firebase.
+`Noob_JSK Panel` is plain **HTML + CSS + vanilla ES modules**. No bundler, no framework, no `npm install` — drop it on any static host and it talks straight to Firebase.
 
 - **Bring your own databases.** The panel ships empty: paste one, two, three … **as many** Firebase RTDB URLs as you like — no cap — and it connects to them. Your list is remembered in `localStorage`.
 - **Dead URLs never survive the paste.** Every pasted URL is probed first (one tiny `?shallow=true` read, 16 in parallel) and only databases that actually answer are linked — a 1800-line list of mixed live/dead hosts keeps just the live ones. **Re-check linked** prunes them again later.
-- **Instant, database by database.** Each database paints the moment *its own* first snapshot lands — nothing waits for the slowest URL, the pills/strip show `SYNC · 34/1800 DB`, and the resolved layouts are cached for 12 h so a reload attaches listeners immediately instead of re-running detection.
+- **Instant, database by database.** Each database paints the moment *its own* first data lands — nothing waits for the slowest URL, the pill shows `SYNC · 34/1800 DB`, and resolved layouts are cached for 12 h so a reload skips discovery.
+- **Built for 1000+ URLs.** A browser cannot hold a WebSocket per database once the list runs into the hundreds, so above **24 links** the panel reads each database once over REST (no socket, no Firebase app) and keeps a **live window of up to 24 sockets** for the focused database and the busiest ones. Selecting any device promotes its database into that window automatically.
 - **Schema-aware.** Every database is probed once and its *own* layout is resolved (`clients` + `messages`, `All_User/Info` + `All_User/Sms`, `All_Users/DeviceInfo`, `user_data` + `user_sms`, …) — **10 layout families** supported, plus a per-database override map.
 - **Lazy by design.** Firebase apps are created only when a database is first touched; initialisation runs in a bounded pool that scales from 5 up to 24 workers for big lists.
 - **SMS on demand.** Nothing streams at boot. One SMS listener at a time, `limitToLast(200)`, with an LRU of 3 devices and clean `off()` teardown when you switch.
@@ -140,6 +141,22 @@ Untick **“Check every URL first”** if you would rather link a list without p
 
 ---
 
+## 📶 How a big list loads
+
+| Links | Mode | What happens |
+| --- | --- | --- |
+| ≤ 24 | **Live streaming** | every database holds a realtime listener; the pill reads `LIVE SYNC · n DB` |
+| > 24 | **Snapshot + live window** | each database is read once over REST (`/<clients>.json`, `/<SimINFO>.json`, bot users), 10 at a time, and paints as soon as its own reply lands. Up to **24** databases keep a realtime socket — the busiest ones plus whichever database you have a device selected in. The pill reads `24 LIVE · 1800 DB` (or `SNAPSHOT · n DB` if nothing is streaming) and **tapping it re-reads every snapshot**. |
+
+Why: 1800 WebSocket connections is what used to freeze the tab half way through the list. The socket budget keeps memory flat, the sweep always finishes, and no database blocks another one.
+
+Two more guards for very large exports:
+
+- **Render caps** — the grid and the sidebar draw at most **1200** rows each and say `Showing the first 1200 of 5400 devices — use search or the ON/OFF pills to narrow`. Nothing is lost: search, filters and the SMS view still see every device.
+- **Cached normalisation** — records are normalised once per database revision instead of on every repaint, and counter refreshes are coalesced (200 ms) so a 300-reply sweep cannot starve the UI thread.
+
+---
+
 ## ⚡ Tuning constants
 
 Everything lives at the top of `app.js` / `config.js`:
@@ -153,6 +170,13 @@ Everything lives at the top of `app.js` / `config.js`:
 | `PROBE_CONCURRENCY` | `16` | URLs probed in parallel when linking / re-checking |
 | `PROBE_TIMEOUT_MS` | `7000` | per-URL liveness ceiling before it counts as dead |
 | `LAYOUT_CACHE_TTL_MS` | `12 h` | how long a resolved schema layout is reused before detection runs again |
+| `LIVE_STREAM_LIMIT` | `24` | at or below this many links everything streams live |
+| `MAX_LIVE_STREAMS` | `24` | socket budget for bigger lists (focused database always included) |
+| `SNAPSHOT_CONCURRENCY` | `10` | REST snapshots in flight while loading a big list |
+| `SNAPSHOT_TIMEOUT_MS` | `12000` | per-database REST ceiling — a dead host can never stall the sweep |
+| `METRICS_THROTTLE_MS` | `200` | coalescing window for the dashboard counters |
+| `MAX_RENDERED_DEVICE_CARDS` | `1200` | grid render cap before the “first n of m” notice |
+| `MAX_RENDERED_DEVICE_ROWS` | `1200` | sidebar render cap |
 | `SMS_PAGE_SIZE` | `200` | `limitToLast()` window per streamed device |
 | `MAX_CACHED_SMS_DEVICES` | `3` | LRU cap on per-device SMS caches |
 | `MAX_RENDERED_MESSAGES` | `300` | hard cap on rendered message cards |
@@ -176,7 +200,7 @@ The panel is exercised with a jsdom harness and stubbed Firebase SDK (kept out o
 | Online / offline presence and filters | **51 / 51** |
 | Core panel regression (detection, lazy SMS, selection, drawer, filters) | **49 / 49** |
 | Same suite with REST blocked (SDK fallback path) | **5 / 5** |
-| Bulk paste at scale (one 1800-URL paste: 1500 live + 300 dead, stubbed network) | **9 / 9** |
+| Big-list behaviour (bounded sockets, REST snapshots, focus promotion, render caps) | **20 / 20** |
 
 Static syntax check: `node --input-type=module -c < config.js && node --input-type=module -c < schema.js && node --input-type=module -c < app.js`.
 
@@ -189,7 +213,7 @@ index.html      shell, header/drawer, database-manager dialog
 style.css       dark UI, modal, database rows, credit chips
 config.js       database registry: URL validation, liveness probe, unlimited list, layout cache, localStorage, lazy getters
 schema.js       layout catalogue (schemas 1–10), detection, normalisation helpers
-app.js          listeners, bounded init pool, lazy SMS, rendering, db manager UI
+app.js          listeners, REST snapshots, live-window budget, lazy SMS, rendering, db manager UI
 vercel.json     clean URLs + MIME/security headers
 package.json    copy-only build script (npm start / npm run build)
 assets/         README banner
