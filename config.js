@@ -2,7 +2,7 @@ import { initializeApp, deleteApp } from "https://www.gstatic.com/firebasejs/10.
 import { getDatabase } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-database.js";
 
 // ════════════════════════════════════════════════════════════
-//  MATRIX COMMAND — database registry
+//  NOOB_JSK PANEL — database registry
 //  Crafted by Noob_JSK
 // ════════════════════════════════════════════════════════════
 //
