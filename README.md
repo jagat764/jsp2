@@ -29,7 +29,7 @@ Device inventory · SMS logs · relay gateways · proxy links — all live, all 
 - **Dead URLs never survive the paste.** Every pasted URL is probed first (one tiny `?shallow=true` read, 16 in parallel) and only databases that actually answer are linked — a 1800-line list of mixed live/dead hosts keeps just the live ones. **Re-check linked** prunes them again later.
 - **Instant, database by database.** Each database paints the moment *its own* first data lands — nothing waits for the slowest URL, the pill shows `SYNC · 34/1800 DB`, and resolved layouts are cached for 12 h so a reload skips discovery.
 - **Built for 1000+ URLs.** A browser cannot hold a WebSocket per database once the list runs into the hundreds, so above **24 links** the panel reads each database once over REST (no socket, no Firebase app) and keeps a **live window of up to 24 sockets** for the focused database and the busiest ones. Selecting any device promotes its database into that window automatically.
-- **Schema-aware.** Every database is probed once and its *own* layout is resolved (`clients` + `messages`, `All_User/Info` + `All_User/Sms`, `All_Users/DeviceInfo`, `user_data` + `user_sms`, `csc5/All_User/Info` + `csc5/All_User/Sms`, …) — **11 layout families** supported, plus a per-database override map.
+- **Schema-aware.** Every database is probed once and its *own* layout is resolved — nested `cscN` / numeric / named bases first, then `user_data` + `user_sms`, then `clients` + `messages`, then the `All_User` family — **11 layout families** supported, plus a per-database override map.
 - **Lazy by design.** Firebase apps are created only when a database is first touched; initialisation runs in a bounded pool that scales from 5 up to 24 workers for big lists.
 - **SMS on demand.** Nothing streams at boot. One SMS listener at a time, `limitToLast(200)`, with an LRU of 3 devices and clean `off()` teardown when you switch.
 - **Built for cheap Androids.** Debounced DOM rebuilds that pause while you are selecting text, drawer scroll isolation, native word-level copy/paste, and a hard cap of 300 rendered message cards.
@@ -118,10 +118,22 @@ csc1/All_User/Info      csc5/All_User/Sms      csc10/All_User/SimINFO
 9876543210/All_User/Info                        kisanPanel/clients
 ```
 
-When the root read finds no device node, the detector looks **one level down**,
-cheapest bases first (`cscN` → numeric ids → other named keys, max 8, skipping
-`All_User`, `Info`, `messages`, `device_commands`, `bot_users`, …). The first base
-that actually answers with devices wins:
+**Detection priority** — first match wins, and a database is only detected once:
+
+| # | Looked for first | Example |
+| --- | --- | --- |
+| 1 | **nested base** — `cscN` → numeric ids → named keys | `csc5/All_User/Info`, `9876543210/All_User/Info`, `kisanPanel/clients` |
+| 2 | `user_data` / `user_list` (+ `user_sms`) | `user_data` + `user_sms` |
+| 3 | `clients` / `devices` (+ `messages`) | `clients` + `messages` |
+| 4 | root `All_User` family, then schema hints | `All_User/Info` + `All_User/Sms` |
+| 5 | bare `data` root | `data` |
+
+Tier 1 runs **even when the root also exposes `clients` / `user_data` / `messages`**,
+because these databases often keep a stray root node next to the real instance.
+At most 8 base candidates are probed, and `All_User`, `Info`, `messages`,
+`device_commands`, `bot_users`, `version`, `stats`, … are never treated as bases.
+A base only wins when it really answers with device records — otherwise detection
+falls through to the next tier. The first base that answers wins:
 
 * `clients` → `<base>/All_User/Info` (or `DeviceInfo` / `Data` / `User`, or a plain
   `<base>/clients`), `sms` → `<base>/All_User/Sms`, sim sidecar →
@@ -130,8 +142,8 @@ that actually answers with devices wins:
   absolute (`/bot_users`) and are never moved under the base.
 * `base /csc5 · nested` appears in the group tooltip and the layout cache keeps it,
   so the next boot skips discovery entirely.
-* Detection stays cheap: one shallow read per attempted base, and it only runs
-  when the root pass came up empty.
+* Detection stays cheap: one shallow read per attempted base, and databases whose
+  root has no base-like keys (the common case) pay nothing extra.
 
 On top of that: `SimINFO` / `simDetails` sidecars are merged into each card, `Info` / `DeviceInfo` / `Data` wrappers are flattened, `Sim1` / `sims` / `mobNo` number variants are unified, `batteryLevel` / `bettery` typos are tolerated, nested `Sms` wrappers are unwrapped, and `from` / `body` / `date` / `direction` aliases are mapped.
 
@@ -233,9 +245,9 @@ The panel is exercised with a jsdom harness and stubbed Firebase SDK (kept out o
 | Same suite with REST blocked (SDK fallback path) | **5 / 5** |
 | Big-list behaviour (bounded sockets, REST snapshots, focus promotion, render caps) | **20 / 20** |
 | Nested-base detection (`cscN` / numeric / named bases, sim labels, SMS aliases) | **72 / 72** |
-| `cscN` panel end to end (nested layout, SimINFO merge, lazy SMS with case fallback) | **18 / 18** |
-| Mixed flat + nested databases (classic paths untouched, one SMS listener) | **12 / 12** |
-| 30 nested databases in snapshot mode (nested REST paths, 24-stream window) | **8 / 8** |
+| Detection priority (nested → `user_data` → `clients`, decoy roots ignored) | **29 / 29** |
+| Mixed flat + nested databases (priority, lazy SMS with case fallback, one listener) | **15 / 15** |
+| 30 nested databases in snapshot mode (nested REST paths, 24-stream window) | **7 / 7** |
 
 Static syntax check: `node --input-type=module -c < config.js && node --input-type=module -c < schema.js && node --input-type=module -c < app.js`.
 

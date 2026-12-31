@@ -186,7 +186,8 @@ export const KNOWN_DATA_ROOTS_RE = new RegExp(
     '^(all_?users?|info|device_?infos?|data|user|users|user_?data|userdata|user_?list|profiles?|' +
     'clients?|devices?|messages?|sms|user_sms|siminfo|simdetails|sims|bot_users|bots|sms_forward|' +
     'pins|guard|licenses|logs|settings|config|queue|command|commands|device_commands|links|' +
-    'outbox|inbox|smsqueue|status|online|updatedat|lastseen|token|tokens)$',
+    'outbox|inbox|smsqueue|status|online|updatedat|lastseen|token|tokens|' +
+    'version|meta|metadata|stats|analytics|count|total|admin|notice|notices|apk|update|updates)$',
     'i'
 );
 export const NESTED_BASE_LIMIT = 8;
@@ -283,6 +284,37 @@ async function discoverUnderBase(cache, databaseUrl, base, fetchImpl) {
     }
 
     return found;
+}
+
+// ══ TIER 1 helper — adopt the first nested base that really holds devices ══
+async function adoptNestedBase(cache, databaseUrl, layout, rootKeys, fetchImpl) {
+    const candidates = nestedBaseCandidates(rootKeys);
+    if (candidates.length === 0) return false;
+
+    for (const base of candidates) {
+        const nested = await discoverUnderBase(cache, databaseUrl, base, fetchImpl);
+        if (!nested) continue;
+
+        layout.base = base;
+        layout.clientsPath = nested.clientsPath;
+        layout.deviceKeys = nested.deviceKeys || null;
+        if (nested.allUsersPath) {
+            // The cscN convention is <All_User>/Sms. Keep it even when the node is
+            // still empty — SMS listeners are lazy, so a missing node costs nothing.
+            layout.smsPath = nested.smsPath || `${nested.allUsersPath}/Sms`;
+            layout.smsDeviceKeys = nested.smsDeviceKeys || null;
+        } else if (nested.smsPath) {
+            layout.smsPath = nested.smsPath;
+            layout.smsDeviceKeys = nested.smsDeviceKeys || null;
+        }
+        if (nested.botUsersPath) layout.botUsersPath = nested.botUsersPath;
+        if (nested.pinsPath) layout.pinsPath = nested.pinsPath;
+        layout.schemaId = layout.schemaId || 11;
+        layout.nestedBase = true;
+        layout.source = 'rest+nested';
+        return true;
+    }
+    return false;
 }
 
 export function describeLayout(layout) {
@@ -396,19 +428,13 @@ export async function detectDatabaseLayout({ databaseUrl, db, hint = null, fetch
 
     // ── REST discovery (preferred: 2–4 tiny shallow reads per database) ──
     if (rootKeys) {
+        let rootAllUsers = null;
         const clientCandidates = [];
         const smsCandidates = [];
 
         for (const rootKey of rootKeys) {
             if (ALL_USERS_RE.test(rootKey)) {
-                const children = await shallowWithCache(cache, databaseUrl, layout.base, rootKey, fetchImpl);
-                const present = new Set(children || []);
-                CLIENT_CHILD_PREFERENCE
-                    .filter(child => present.has(child))
-                    .forEach(child => clientCandidates.push(`${rootKey}/${child}`));
-                ['Sms', 'SMS', 'sms'].filter(node => present.has(node))
-                    .forEach(node => smsCandidates.push(`${rootKey}/${node}`));
-                if (present.has('bot_users')) layout.botUsersPath = `${rootKey}/bot_users`;
+                rootAllUsers = rootKey;
                 continue;
             }
             if (SMS_ROOT_RE.test(rootKey)) smsCandidates.push(rootKey);
@@ -417,91 +443,106 @@ export async function detectDatabaseLayout({ databaseUrl, db, hint = null, fetch
             else if (CLIENT_ROOT_HINT_RE.test(rootKey)) clientCandidates.push(rootKey);
         }
 
-        // A schema hint only re-orders the candidates; it never excludes real data.
-        // `/clients` keeps priority (same rule as the v9 discovery pass).
-        const orderedClients = candidateNodes('clients', layout.schemaId);
-        const priority = path => {
-            if (/^clients$/i.test(path)) return 0;
-            const index = orderedClients.indexOf(path);
-            return index === -1 ? 500 : 10 + index;
-        };
-        clientCandidates.sort((a, b) => priority(a) - priority(b));
+        // ══ TIER 1 — nested bases: cscN → numeric ids → named keys ══
+        // Always tried first, on purpose. These panels keep every real node one
+        // level down, and a stray root `clients` / `user_data` / `messages`
+        // must never win over `/csc5/All_User/Info`.
+        await adoptNestedBase(cache, databaseUrl, layout, rootKeys, fetchImpl);
 
-        for (const candidate of clientCandidates) {
-            const keys = await shallowWithCache(cache, databaseUrl, layout.base, candidate, fetchImpl);
-            if (keys && keys.length > 0) {
-                layout.clientsPath = candidate;
-                layout.deviceKeys = keys;
-                break;
-            }
-        }
-
-        // Last resort: a bare `data` root (some builds keep devices there).
-        if (!layout.clientsPath && rootKeys.includes('data')) {
-            const dataKeys = await shallowWithCache(cache, databaseUrl, layout.base, 'data', fetchImpl);
-            if (dataKeys && dataKeys.length > 0) {
-                layout.clientsPath = 'data';
-                layout.deviceKeys = dataKeys;
-            }
-        }
-
-        const orderedSms = candidateNodes('messages', layout.schemaId)
-            .filter(path => smsCandidates.includes(path));
-        smsCandidates.forEach(path => { if (!orderedSms.includes(path)) orderedSms.push(path); });
-
-        for (const candidate of orderedSms) {
-            const keys = await shallowWithCache(cache, databaseUrl, layout.base, candidate, fetchImpl);
-            if (keys && keys.length > 0) {
-                layout.smsPath = candidate;
-                layout.smsDeviceKeys = keys;
-                break;
-            }
-        }
-
-        // ── NESTED BASE ROOTS (cscN family) ──
-        // Nothing usable at the root: the data probably lives one level down,
-        // e.g. /csc5/All_User/Info or /9876543210/All_User/Info.
         if (!layout.clientsPath) {
-            for (const base of nestedBaseCandidates(rootKeys)) {
-                const nested = await discoverUnderBase(cache, databaseUrl, base, fetchImpl);
-                if (!nested) continue;
+            // ══ TIER 2 — `user_data` / `user_list` ══
+            // ══ TIER 3 — `clients` / `devices` ══
+            // ══ TIER 4 — `All_User` family, then whatever the hint suggests ══
+            const clientPriority = path => {
+                const lower = String(path).toLowerCase();
+                if (/^user_?data$/.test(lower) || /^user_?list$/.test(lower)) return 10;
+                if (/^clients?$/.test(lower)) return 20;
+                if (/^devices?$/.test(lower)) return 30;
+                if (lower.startsWith('all_user')) return 40;
+                const hinted = candidateNodes('clients', layout.schemaId).indexOf(path);
+                return hinted === -1 ? 500 : 100 + hinted;
+            };
+            clientCandidates.sort((left, right) => clientPriority(left) - clientPriority(right));
 
-                layout.base = base;
-                layout.clientsPath = nested.clientsPath;
-                layout.deviceKeys = nested.deviceKeys || null;
-                if (nested.allUsersPath) {
-                    // The cscN convention is <All_User>/Sms. Keep it even when the
-                    // node is still empty — SMS listeners are lazy, so it is free.
-                    layout.smsPath = nested.smsPath || `${nested.allUsersPath}/Sms`;
-                    layout.smsDeviceKeys = nested.smsDeviceKeys || null;
-                } else if (layout.smsPath) {
-                    // SMS really does live at the true root (next to /cscN) — pin
-                    // it absolute so `layout.base` cannot move it.
-                    layout.smsPath = `/${layout.smsPath}`;
-                }
-                if (nested.botUsersPath) layout.botUsersPath = nested.botUsersPath;
-                if (nested.pinsPath) layout.pinsPath = nested.pinsPath;
-                layout.schemaId = layout.schemaId || 11;
-                layout.nestedBase = true;
-                layout.source = 'rest+nested';
-                break;
+            // `All_User` children are only read once the cheaper tiers are gone.
+            if (rootAllUsers) {
+                const children = await shallowWithCache(cache, databaseUrl, layout.base, rootAllUsers, fetchImpl);
+                const present = new Set(children || []);
+                CLIENT_CHILD_PREFERENCE
+                    .filter(child => present.has(child))
+                    .forEach(child => {
+                        const path = `${rootAllUsers}/${child}`;
+                        if (!clientCandidates.includes(path)) clientCandidates.push(path);
+                    });
+                ['Sms', 'SMS', 'sms'].filter(node => present.has(node))
+                    .forEach(node => {
+                        const path = `${rootAllUsers}/${node}`;
+                        if (!smsCandidates.includes(path)) smsCandidates.push(path);
+                    });
+                if (present.has('bot_users')) layout.botUsersPath = `${rootAllUsers}/bot_users`;
             }
 
-            // `bot_users` / `pins` usually stay at the true root even when the
-            // devices live under /csc5 — leading slash = absolute (no base).
-            if (layout.nestedBase) {
-                if (!layout.botUsersPath) {
-                    const rootBots = rootKeys.find(key => /^(bot_users|bots|sms_forward)$/i.test(key));
-                    if (rootBots) layout.botUsersPath = `/${rootBots}`;
+            for (const candidate of clientCandidates) {
+                const keys = await shallowWithCache(cache, databaseUrl, layout.base, candidate, fetchImpl);
+                if (keys && keys.length > 0) {
+                    layout.clientsPath = candidate;
+                    layout.deviceKeys = keys;
+                    break;
                 }
-                if (!layout.pinsPath) {
-                    const rootPins = rootKeys.find(key => /^(pins|guard|licenses)$/i.test(key));
-                    if (rootPins) layout.pinsPath = `/${rootPins}`;
+            }
+
+            // Last resort: a bare `data` root (some builds keep devices there).
+            if (!layout.clientsPath && rootKeys.includes('data')) {
+                const dataKeys = await shallowWithCache(cache, databaseUrl, layout.base, 'data', fetchImpl);
+                if (dataKeys && dataKeys.length > 0) {
+                    layout.clientsPath = 'data';
+                    layout.deviceKeys = dataKeys;
                 }
             }
         }
 
-        if (!layout.nestedBase && !layout.botUsersPath) {
+        // ══ SMS root — `user_sms` next to `user_data`, `messages` next to `clients` ══
+        if (!layout.smsPath && smsCandidates.length > 0) {
+            const clients = String(layout.clientsPath || '').toLowerCase();
+            const preferUserSms = /^user_?data$|^user_?list$/.test(clients);
+            const smsPriority = path => {
+                const lower = String(path).toLowerCase();
+                const isUserSms = /^user_?sms$/.test(lower);
+                const isMessages = /^(messages?|sms)$/.test(lower);
+                if (preferUserSms && isUserSms) return 10;
+                if (!preferUserSms && isMessages) return 10;
+                if (lower.startsWith('all_user')) return clients.startsWith('all_user') ? 15 : 40;
+                if (isMessages || isUserSms) return 20;
+                const hinted = candidateNodes('messages', layout.schemaId).indexOf(path);
+                return hinted === -1 ? 500 : 100 + hinted;
+            };
+            const orderedSms = Array.from(new Set(smsCandidates))
+                .sort((left, right) => smsPriority(left) - smsPriority(right));
+
+            for (const candidate of orderedSms) {
+                const keys = await shallowWithCache(cache, databaseUrl, layout.base, candidate, fetchImpl);
+                if (keys && keys.length > 0) {
+                    layout.smsPath = candidate;
+                    layout.smsDeviceKeys = keys;
+                    break;
+                }
+            }
+        }
+
+        // `bot_users` / `pins` usually stay at the true root even when the devices
+        // live under /csc5 — a leading slash means absolute (no base).
+        if (layout.nestedBase) {
+            if (!layout.botUsersPath) {
+                const rootBots = rootKeys.find(key => /^(bot_users|bots|sms_forward)$/i.test(key));
+                if (rootBots) layout.botUsersPath = `/${rootBots}`;
+            }
+            if (!layout.pinsPath) {
+                const rootPins = rootKeys.find(key => /^(pins|guard|licenses)$/i.test(key));
+                if (rootPins) layout.pinsPath = `/${rootPins}`;
+            }
+        }
+
+        if (!layout.botUsersPath) {
             layout.botUsersPath = rootKeys.find(key => /^(bot_users|bots|sms_forward)$/i.test(key)) || null;
         }
         if (!layout.botUsersPath) {
