@@ -499,6 +499,7 @@ function cacheableLayout(layout) {
         pinsPath: pick(layout.pinsPath),
         simPath: pick(layout.simPath),
         schemaId: Number(layout.schemaId) || null,
+        nestedBase: !!layout.nestedBase,
         source: layout.source || 'defaults'
     };
 }
@@ -578,10 +579,14 @@ export function getDb(name) {
 //   All_User/Sms  | All_Users/SMS        | user_sms  | messages …
 //   SimINFO / simDetails sidecars next to info-style roots
 //
+// Nested bases (`/csc5/All_User/Info`, `/9876543210/All_User/Info`, …) are found
+// automatically: when the root holds no device node the detector looks one level
+// down and pins `base` for you.
+//
 // You only need an entry here when a database needs help. All fields are optional:
 //
 //   export const dbSchemas = {
-//       // pin the layout family (1–10, see schema.js SCHEMA_DEFINITIONS)
+//       // pin the layout family (1–11, see schema.js SCHEMA_DEFINITIONS)
 //       myPanel: { schema: 6 },
 //
 //       // data lives under a base prefix (/csc5, /5, …)
