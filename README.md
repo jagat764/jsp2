@@ -130,10 +130,19 @@ csc1/All_User/Info      csc5/All_User/Sms      csc10/All_User/SimINFO
 
 Tier 1 runs **even when the root also exposes `clients` / `user_data` / `messages`**,
 because these databases often keep a stray root node next to the real instance.
-At most 8 base candidates are probed, and `All_User`, `Info`, `messages`,
-`device_commands`, `bot_users`, `version`, `stats`, … are never treated as bases.
-A base only wins when it really answers with device records — otherwise detection
-falls through to the next tier. The first base that answers wins:
+What a base has to prove depends on its key:
+
+* **Instance keys** — `csc5`, `9876543210`, … are unambiguous, so a plain
+  `clients` / `users` child inside them is enough.
+* **Named keys** — a named root only qualifies when it really contains an
+  `All_User` tree; otherwise it is used only as a *last resort* (after
+  `user_data` and `clients`), which keeps `kisanPanel/clients` working without
+  letting containers like `panel`, `backup` or `admin` hijack a database.
+
+At most 8 instance keys and 4 named keys are probed, and `All_User`, `Info`,
+`messages`, `device_commands`, `bot_users`, `version`, `stats`, … are never
+treated as bases. A base only wins when it really answers with device records.
+The first base that answers wins:
 
 * `clients` → `<base>/All_User/Info` (or `DeviceInfo` / `Data` / `User`, or a plain
   `<base>/clients`), `sms` → `<base>/All_User/Sms`, sim sidecar →
@@ -177,7 +186,7 @@ Pasting a huge list used to mean waiting on a hundred dead hosts. Now:
    * `401` / `403` → the database is real but its rules deny anonymous reads; it is linked and flagged `no read access`.
    * `404`, `5xx`, DNS failure, timeout → **dead**: never stored, never re-tried on reload, listed in the dialog.
 3. **Show instantly** — after linking, connections are lazy descriptors and the init pool drains them with up to 24 workers. Each database renders its devices the moment *its own* snapshot arrives: the pill counts `SYNC · 34/1800 DB`, a strip above the grid shows how many databases have answered, and cards just keep appearing. Nothing waits for the slowest URL.
-4. **Reload fast** — the resolved node paths are cached per URL for 12 h (`localStorage → noobJsk.matrix.layouts.v1`), so the next boot attaches listeners immediately instead of re-running schema discovery. If a cached layout later returns no devices, it is re-detected once and the listeners re-attach automatically.
+4. **Reload fast** — the resolved node paths are cached per URL for 12 h (`localStorage → noobJsk.matrix.layouts.v1`), so the next boot attaches listeners immediately instead of re-running schema discovery. If a cached layout later returns no devices, it is re-detected once and the listeners re-attach automatically. The cached payload carries its own version (`LAYOUT_CACHE_VERSION`), so a detection fix invalidates old entries without renaming the storage key.
 5. **Keep it clean** — **Re-check linked** probes every linked database again and unlinks the dead ones (their listeners, cached data and cached layout go with them).
 
 Untick **“Check every URL first”** if you would rather link a list without probing (the preference is remembered). Each linked row shows the last verdict: `live` or `no read access`.
@@ -245,8 +254,8 @@ The panel is exercised with a jsdom harness and stubbed Firebase SDK (kept out o
 | Same suite with REST blocked (SDK fallback path) | **5 / 5** |
 | Big-list behaviour (bounded sockets, REST snapshots, focus promotion, render caps) | **20 / 20** |
 | Nested-base detection (`cscN` / numeric / named bases, sim labels, SMS aliases) | **72 / 72** |
-| Detection priority (nested → `user_data` → `clients`, decoy roots ignored) | **29 / 29** |
-| Mixed flat + nested databases (priority, lazy SMS with case fallback, one listener) | **15 / 15** |
+| Detection priority (nested → `user_data` → `clients`, decoy roots ignored) | **39 / 39** |
+| Mixed flat + nested databases (priority, stale cache dropped, lazy SMS, one listener) | **19 / 19** |
 | 30 nested databases in snapshot mode (nested REST paths, 24-stream window) | **7 / 7** |
 
 Static syntax check: `node --input-type=module -c < config.js && node --input-type=module -c < schema.js && node --input-type=module -c < app.js`.

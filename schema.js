@@ -190,7 +190,8 @@ export const KNOWN_DATA_ROOTS_RE = new RegExp(
     'version|meta|metadata|stats|analytics|count|total|admin|notice|notices|apk|update|updates)$',
     'i'
 );
-export const NESTED_BASE_LIMIT = 8;
+export const NESTED_BASE_LIMIT = 8;      // instance keys (cscN / numeric) worth probing
+export const NAMED_BASE_LIMIT = 4;       // named keys worth probing, keeps big lists cheap
 
 // Ordered list of root keys worth inspecting as a nested base.
 export function nestedBaseCandidates(rootKeys) {
@@ -217,7 +218,11 @@ export function nestedBaseCandidates(rootKeys) {
 }
 
 // Inspects one candidate base and returns the node paths inside it, or null.
-async function discoverUnderBase(cache, databaseUrl, base, fetchImpl) {
+// `allowPlainClientRoot` is opt-in: only instance-style keys (cscN / numeric ids)
+// may be resolved through a bare `clients`/`users` child. For any other key that
+// would let an unrelated container (`panel`, `backup`, `admin`, …) hijack a
+// database that really keeps its devices at the root.
+async function discoverUnderBase(cache, databaseUrl, base, fetchImpl, { allowPlainClientRoot = false } = {}) {
     const keys = await shallowWithCache(cache, databaseUrl, base, '', fetchImpl);
     if (!keys || keys.length === 0) return null;
 
@@ -250,7 +255,7 @@ async function discoverUnderBase(cache, databaseUrl, base, fetchImpl) {
         if (present.has('bot_users')) found.botUsersPath = `${allUserKey}/bot_users`;
     }
 
-    if (!found.clientsPath) {
+    if (!found.clientsPath && allowPlainClientRoot) {
         const direct = keys.filter(key => CLIENT_ROOT_RE.test(key) || CLIENT_ROOT_HINT_RE.test(key));
         for (const candidate of direct) {
             const childKeys = await shallowWithCache(cache, databaseUrl, base, candidate, fetchImpl);
@@ -287,13 +292,22 @@ async function discoverUnderBase(cache, databaseUrl, base, fetchImpl) {
 }
 
 // ══ TIER 1 helper — adopt the first nested base that really holds devices ══
-async function adoptNestedBase(cache, databaseUrl, layout, rootKeys, fetchImpl) {
-    const candidates = nestedBaseCandidates(rootKeys);
-    if (candidates.length === 0) return false;
+// `requireAllUser` is used for named keys: only an `All_User` tree inside them is
+// unambiguous proof of an instance. Instance-style keys (cscN, numeric ids) may
+// also resolve through a plain `clients`/`users` child.
+function isInstanceBaseKey(key) {
+    return CSC_BASE_RE.test(String(key || '')) || NUMERIC_BASE_RE.test(String(key || ''));
+}
+
+async function adoptNestedBase(cache, databaseUrl, layout, candidates, fetchImpl, { requireAllUser = false } = {}) {
+    if (!Array.isArray(candidates) || candidates.length === 0) return false;
 
     for (const base of candidates) {
-        const nested = await discoverUnderBase(cache, databaseUrl, base, fetchImpl);
+        const nested = await discoverUnderBase(cache, databaseUrl, base, fetchImpl, {
+            allowPlainClientRoot: !requireAllUser
+        });
         if (!nested) continue;
+        if (requireAllUser && !nested.allUsersPath) continue;
 
         layout.base = base;
         layout.clientsPath = nested.clientsPath;
@@ -447,7 +461,18 @@ export async function detectDatabaseLayout({ databaseUrl, db, hint = null, fetch
         // Always tried first, on purpose. These panels keep every real node one
         // level down, and a stray root `clients` / `user_data` / `messages`
         // must never win over `/csc5/All_User/Info`.
-        await adoptNestedBase(cache, databaseUrl, layout, rootKeys, fetchImpl);
+        //
+        // Instance keys (`csc5`, `9876543210`, …) are unambiguous and accept a
+        // plain `clients` child. Named keys only qualify when they really hold an
+        // `All_User` tree — otherwise a random container would swallow the panel.
+        const baseCandidates = nestedBaseCandidates(rootKeys);
+        const instanceBases = baseCandidates.filter(isInstanceBaseKey);
+        const namedBases = baseCandidates.filter(key => !isInstanceBaseKey(key)).slice(0, NAMED_BASE_LIMIT);
+
+        await adoptNestedBase(cache, databaseUrl, layout, instanceBases, fetchImpl);
+        if (!layout.clientsPath) {
+            await adoptNestedBase(cache, databaseUrl, layout, namedBases, fetchImpl, { requireAllUser: true });
+        }
 
         if (!layout.clientsPath) {
             // ══ TIER 2 — `user_data` / `user_list` ══
@@ -499,6 +524,12 @@ export async function detectDatabaseLayout({ databaseUrl, db, hint = null, fetch
                     layout.deviceKeys = dataKeys;
                 }
             }
+        }
+
+        // Fallback: a named key that only exposes plain `clients` / `messages`
+        // (e.g. `kisanPanel/clients`). Only reached when nothing better exists.
+        if (!layout.clientsPath && namedBases.length > 0) {
+            await adoptNestedBase(cache, databaseUrl, layout, namedBases, fetchImpl);
         }
 
         // ══ SMS root — `user_sms` next to `user_data`, `messages` next to `clients` ══
