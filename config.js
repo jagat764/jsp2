@@ -457,6 +457,9 @@ export async function probeDatabaseUrls(entries, {
 // immediately and data appears straight away.
 export const LAYOUT_CACHE_KEY = 'noobJsk.matrix.layouts.v1';
 export const LAYOUT_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+// The payload carries its own version, so a detection fix invalidates cached
+// layouts WITHOUT renaming the storage key. Old entries simply stop matching.
+export const LAYOUT_CACHE_VERSION = 2;
 
 function readLayoutStore() {
     const storage = safeStorage();
@@ -492,6 +495,7 @@ function cacheableLayout(layout) {
     // SMS device list, so it is not worth caching.
     if (!clientsPath) return null;
     return {
+        v: LAYOUT_CACHE_VERSION,
         base: pick(layout.base) || '',
         clientsPath,
         smsPath: pick(layout.smsPath),
@@ -520,6 +524,7 @@ export function readCachedLayout(url, { now = Date.now(), ttlMs = LAYOUT_CACHE_T
     if (!entry || !entry.layout || typeof entry.layout !== 'object') return null;
     const at = Number(entry.at) || 0;
     if (!at || now - at > ttlMs || now - at < -60000) return null;
+    if (Number(entry.layout.v) !== LAYOUT_CACHE_VERSION) return null;   // stale detection
     const cached = cacheableLayout(entry.layout);
     if (!cached) return null;
     return {
