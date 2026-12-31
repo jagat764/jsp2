@@ -20,6 +20,7 @@ import {
     describeLayout,
     fullNodePath,
     joinPath,
+    resolveLayoutPath,
     normalizeDeviceRecord,
     normalizeSmsEntry,
     unwrapSmsNode
@@ -403,7 +404,9 @@ function clientsNodePath(dbName) {
 function smsNodePath(dbName) {
     const layout = layoutFor(dbName);
     const smsPath = (layout && layout.smsPath) || 'messages';
-    return layout ? joinPath(layout.base, smsPath) : smsPath;
+    // resolveLayoutPath honours absolute paths, so a nested layout can point at
+    // /csc5/All_User/Sms while another node stays at the true root.
+    return layout ? resolveLayoutPath(layout, smsPath) : smsPath;
 }
 
 // Raw record straight from Firebase (used by the send-SMS layout detector).
@@ -604,7 +607,7 @@ async function snapshotDatabase(dbName) {
     let gotData = false;
 
     if (layout.clientsPath) {
-        const clients = await restSnapshot(databaseUrl, joinPath(layout.base, layout.clientsPath));
+        const clients = await restSnapshot(databaseUrl, resolveLayoutPath(layout, layout.clientsPath));
         if (clients.ok) {
             clientsData[dbName] = clients.value || {};
             bumpRecordRev(dbName);
@@ -612,14 +615,14 @@ async function snapshotDatabase(dbName) {
             loadedDbs.add(dbName);
             gotData = true;
         }
-        const botsPath = layout.botUsersPath ? joinPath(layout.base, layout.botUsersPath) : 'bot_users';
+        const botsPath = layout.botUsersPath ? resolveLayoutPath(layout, layout.botUsersPath) : 'bot_users';
         const bots = await restSnapshot(databaseUrl, botsPath, { timeoutMs: SNAPSHOT_TIMEOUT_MS / 2 });
         if (bots.ok) botUsersData[dbName] = bots.value || {};
 
         // SimINFO / simDetails sidecar — without it the phone numbers and
         // carriers of info-style databases stay empty in snapshot mode.
         if (layout.simPath) {
-            const sim = await restSnapshot(databaseUrl, joinPath(layout.base, layout.simPath), { timeoutMs: SNAPSHOT_TIMEOUT_MS / 2 });
+            const sim = await restSnapshot(databaseUrl, resolveLayoutPath(layout, layout.simPath), { timeoutMs: SNAPSHOT_TIMEOUT_MS / 2 });
             if (sim.ok) {
                 simsSidecar[dbName] = sim.value || {};
                 bumpRecordRev(dbName);
@@ -808,7 +811,7 @@ async function attachDatabaseListeners(dbName) {
 
         // SimINFO / simDetails sidecar next to info-style roots.
         if (layout && layout.simPath) {
-            const simPath = joinPath(layout.base, layout.simPath);
+            const simPath = resolveLayoutPath(layout, layout.simPath);
             track(onValue(ref(db, `/${simPath}`), snapshot => {
                 simsSidecar[dbName] = snapshot.val() || {};
                 bumpRecordRev(dbName);
@@ -1490,7 +1493,16 @@ const ORIGINAL_KEY_FIELDS = ['_cscOriginalKey', 'originalKey', 'OriginalKey', '_
 function keyVariants(devId) {
     const raw = String(devId || '');
     const variants = [raw];
-    [raw.replace(/\s+/g, '_'), raw.replace(/[\s.-]+/g, ''), raw.replace(/\s+/g, ''), raw.trim()].forEach(candidate => {
+    // cscN panels lowercase every id (normalizeCscId), so the Sms node can be
+    // `deva` while All_User/Info says `DevA`. Case variants cover that hop.
+    [
+        raw.replace(/\s+/g, '_'),
+        raw.replace(/[\s.-]+/g, ''),
+        raw.replace(/\s+/g, ''),
+        raw.trim(),
+        raw.toLowerCase(),
+        raw.toUpperCase()
+    ].forEach(candidate => {
         if (candidate && !variants.includes(candidate)) variants.push(candidate);
     });
     return variants;

@@ -11,7 +11,7 @@ Device inventory · SMS logs · relay gateways · proxy links — all live, all 
 
 [![by Noob_JSK](https://img.shields.io/badge/crafted%20by-Noob__JSK-22d3ee?style=for-the-badge&labelColor=020617)](#-credits)
 [![no build](https://img.shields.io/badge/build-none-0ea5e9?style=for-the-badge&labelColor=020617)](#-quick-start)
-[![schemas 1–10](https://img.shields.io/badge/schemas-1%E2%80%9310-8b5cf6?style=for-the-badge&labelColor=020617)](#-schema-matrix)
+[![schemas 1–11](https://img.shields.io/badge/schemas-1%E2%80%9311-8b5cf6?style=for-the-badge&labelColor=020617)](#-schema-matrix)
 [![unlimited DBs](https://img.shields.io/badge/databases-unlimited-10b981?style=for-the-badge&labelColor=020617)](#-linking-your-own-databases)
 [![MIT](https://img.shields.io/badge/license-MIT-f59e0b?style=for-the-badge&labelColor=020617)](LICENSE)
 
@@ -29,7 +29,7 @@ Device inventory · SMS logs · relay gateways · proxy links — all live, all 
 - **Dead URLs never survive the paste.** Every pasted URL is probed first (one tiny `?shallow=true` read, 16 in parallel) and only databases that actually answer are linked — a 1800-line list of mixed live/dead hosts keeps just the live ones. **Re-check linked** prunes them again later.
 - **Instant, database by database.** Each database paints the moment *its own* first data lands — nothing waits for the slowest URL, the pill shows `SYNC · 34/1800 DB`, and resolved layouts are cached for 12 h so a reload skips discovery.
 - **Built for 1000+ URLs.** A browser cannot hold a WebSocket per database once the list runs into the hundreds, so above **24 links** the panel reads each database once over REST (no socket, no Firebase app) and keeps a **live window of up to 24 sockets** for the focused database and the busiest ones. Selecting any device promotes its database into that window automatically.
-- **Schema-aware.** Every database is probed once and its *own* layout is resolved (`clients` + `messages`, `All_User/Info` + `All_User/Sms`, `All_Users/DeviceInfo`, `user_data` + `user_sms`, …) — **10 layout families** supported, plus a per-database override map.
+- **Schema-aware.** Every database is probed once and its *own* layout is resolved (`clients` + `messages`, `All_User/Info` + `All_User/Sms`, `All_Users/DeviceInfo`, `user_data` + `user_sms`, `csc5/All_User/Info` + `csc5/All_User/Sms`, …) — **11 layout families** supported, plus a per-database override map.
 - **Lazy by design.** Firebase apps are created only when a database is first touched; initialisation runs in a bounded pool that scales from 5 up to 24 workers for big lists.
 - **SMS on demand.** Nothing streams at boot. One SMS listener at a time, `limitToLast(200)`, with an LRU of 3 devices and clean `off()` teardown when you switch.
 - **Built for cheap Androids.** Debounced DOM rebuilds that pause while you are selecting text, drawer scroll isolation, native word-level copy/paste, and a hard cap of 300 rendered message cards.
@@ -106,10 +106,41 @@ Auto-detected from a single shallow read of the database root; the `source` is r
 | 8 | `All_User/Data` | `All_User/Sms`, `All_User/Commands` |
 | 9 | `All_User/Info` | `All_User/SMS` |
 | 10 | `user_data` | `user_sms` |
+| 11 | `<base>/All_User/Info` | `<base>/All_User/Sms` |
+
+### Nested bases (`cscN`)
+
+A whole family of panels keeps one instance per root key instead of putting the
+devices at the root:
+
+```
+csc1/All_User/Info      csc5/All_User/Sms      csc10/All_User/SimINFO
+9876543210/All_User/Info                        kisanPanel/clients
+```
+
+When the root read finds no device node, the detector looks **one level down**,
+cheapest bases first (`cscN` → numeric ids → other named keys, max 8, skipping
+`All_User`, `Info`, `messages`, `device_commands`, `bot_users`, …). The first base
+that actually answers with devices wins:
+
+* `clients` → `<base>/All_User/Info` (or `DeviceInfo` / `Data` / `User`, or a plain
+  `<base>/clients`), `sms` → `<base>/All_User/Sms`, sim sidecar →
+  `<base>/All_User/SimINFO`.
+* `bot_users` / `pins` usually stay at the *true* root, so those paths are pinned
+  absolute (`/bot_users`) and are never moved under the base.
+* `base /csc5 · nested` appears in the group tooltip and the layout cache keeps it,
+  so the next boot skips discovery entirely.
+* Detection stays cheap: one shallow read per attempted base, and it only runs
+  when the root pass came up empty.
 
 On top of that: `SimINFO` / `simDetails` sidecars are merged into each card, `Info` / `DeviceInfo` / `Data` wrappers are flattened, `Sim1` / `sims` / `mobNo` number variants are unified, `batteryLevel` / `bettery` typos are tolerated, nested `Sms` wrappers are unwrapped, and `from` / `body` / `date` / `direction` aliases are mapped.
 
-SMS paths are tried in order — `<smsRoot>/<devId>` → the original raw key → normalised key variants (space → `_`, strip ` .-`) — and if every attempt fails the UI prints the exact list of paths it tried.
+`SimINFO` labels in the `cscN` family are single strings — `"9876543210 - Airtel"`,
+`"9876543210—Jio"` or a bare number — and are split with `parseSimLabel()`, so the
+card shows the number and the carrier separately and `Sim1..Sim4` / `subID1..4` /
+`dualSim` never leak the raw label.
+
+SMS paths are tried in order — `<smsRoot>/<devId>` → the original raw key (`_cscOriginalKey`, `originalKey`, …) → normalised key variants (space → `_`, strip ` .-`, lower case, upper case) — and if every attempt fails the UI prints the exact list of paths it tried. The case variants matter because `cscN` panels lower-case every device id before writing `All_User/Sms/<id>`.
 
 ### Online / offline resolution
 
@@ -201,6 +232,10 @@ The panel is exercised with a jsdom harness and stubbed Firebase SDK (kept out o
 | Core panel regression (detection, lazy SMS, selection, drawer, filters) | **49 / 49** |
 | Same suite with REST blocked (SDK fallback path) | **5 / 5** |
 | Big-list behaviour (bounded sockets, REST snapshots, focus promotion, render caps) | **20 / 20** |
+| Nested-base detection (`cscN` / numeric / named bases, sim labels, SMS aliases) | **72 / 72** |
+| `cscN` panel end to end (nested layout, SimINFO merge, lazy SMS with case fallback) | **18 / 18** |
+| Mixed flat + nested databases (classic paths untouched, one SMS listener) | **12 / 12** |
+| 30 nested databases in snapshot mode (nested REST paths, 24-stream window) | **8 / 8** |
 
 Static syntax check: `node --input-type=module -c < config.js && node --input-type=module -c < schema.js && node --input-type=module -c < app.js`.
 
@@ -212,7 +247,7 @@ Static syntax check: `node --input-type=module -c < config.js && node --input-ty
 index.html      shell, header/drawer, database-manager dialog
 style.css       dark UI, modal, database rows, credit chips
 config.js       database registry: URL validation, liveness probe, unlimited list, layout cache, localStorage, lazy getters
-schema.js       layout catalogue (schemas 1–10), detection, normalisation helpers
+schema.js       layout catalogue (schemas 1–11), detection + nested bases, normalisation helpers
 app.js          listeners, REST snapshots, live-window budget, lazy SMS, rendering, db manager UI
 vercel.json     clean URLs + MIME/security headers
 package.json    copy-only build script (npm start / npm run build)

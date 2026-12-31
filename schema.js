@@ -73,6 +73,16 @@ export const SCHEMA_DEFINITIONS = {
             pins: ['pins']
         }
     },
+    11: {
+        id: 11,
+        label: 'cscN / <base> + All_User',
+        nodes: {
+            clients: ['All_User/Info', 'All_Users/Info', 'All_User/DeviceInfo', 'All_Users/DeviceInfo', 'All_User/Data', 'All_User/User'],
+            messages: ['All_User/Sms', 'All_Users/Sms', 'All_User/SMS', 'All_Users/SMS', 'All_User/user_sms'],
+            bot_users: ['bot_users', 'bots'],
+            pins: ['pins']
+        }
+    },
     10: {
         id: 10,
         label: 'user_data + user_sms',
@@ -160,11 +170,127 @@ export function schemaIdForPaths(clientsPath, smsPath) {
     return null;
 }
 
+// ─── NESTED BASE ROOTS (cscN family) ───
+// A whole family of panels keeps one All_User tree per "instance" directory:
+//
+//   /csc1/All_User/Info   /csc5/All_User/Sms    /csc10/All_User/SimINFO
+//   /9876543210/All_User/Info                   /kisan/All_User/Info
+//
+// The root keys are instance ids, not data roots, so the plain discovery pass
+// finds nothing. These helpers look one level down and take the first base that
+// actually holds device records.
+export const CSC_BASE_RE = /^csc[\s_-]*\d+$/i;
+export const NUMERIC_BASE_RE = /^\d{6,12}$/;
+export const GENERIC_BASE_RE = /^[A-Za-z][A-Za-z0-9_]{1,}$/;
+export const KNOWN_DATA_ROOTS_RE = new RegExp(
+    '^(all_?users?|info|device_?infos?|data|user|users|user_?data|userdata|user_?list|profiles?|' +
+    'clients?|devices?|messages?|sms|user_sms|siminfo|simdetails|sims|bot_users|bots|sms_forward|' +
+    'pins|guard|licenses|logs|settings|config|queue|command|commands|device_commands|links|' +
+    'outbox|inbox|smsqueue|status|online|updatedat|lastseen|token|tokens)$',
+    'i'
+);
+export const NESTED_BASE_LIMIT = 8;
+
+// Ordered list of root keys worth inspecting as a nested base.
+export function nestedBaseCandidates(rootKeys) {
+    if (!Array.isArray(rootKeys) || rootKeys.length === 0) return [];
+
+    const csc = [];
+    const numeric = [];
+    const named = [];
+
+    rootKeys.forEach(key => {
+        const name = String(key == null ? '' : key).trim();
+        if (!name) return;
+        if (CSC_BASE_RE.test(name)) csc.push(name);
+        else if (NUMERIC_BASE_RE.test(name)) numeric.push(name);
+        else if (GENERIC_BASE_RE.test(name) && !KNOWN_DATA_ROOTS_RE.test(name)) named.push(name);
+    });
+
+    const digits = value => Number(String(value).replace(/\D/g, '')) || 0;
+    csc.sort((a, b) => digits(a) - digits(b) || a.localeCompare(b));
+    numeric.sort((a, b) => digits(a) - digits(b) || a.localeCompare(b));
+    named.sort((a, b) => a.localeCompare(b));
+
+    return [...csc, ...numeric, ...named].slice(0, NESTED_BASE_LIMIT);
+}
+
+// Inspects one candidate base and returns the node paths inside it, or null.
+async function discoverUnderBase(cache, databaseUrl, base, fetchImpl) {
+    const keys = await shallowWithCache(cache, databaseUrl, base, '', fetchImpl);
+    if (!keys || keys.length === 0) return null;
+
+    const found = {
+        clientsPath: null,
+        allUsersPath: null,
+        smsPath: null,
+        botUsersPath: null,
+        pinsPath: null,
+        deviceKeys: null,
+        smsDeviceKeys: null
+    };
+
+    const allUserKey = keys.find(key => ALL_USERS_RE.test(key));
+    if (allUserKey) {
+        found.allUsersPath = allUserKey;
+        const children = await shallowWithCache(cache, databaseUrl, base, allUserKey, fetchImpl);
+        const present = new Set(children || []);
+        const clientChild = CLIENT_CHILD_PREFERENCE.find(child => present.has(child));
+        if (clientChild) {
+            found.clientsPath = `${allUserKey}/${clientChild}`;
+            // Device ids: the layout needs them before the first paint.
+            found.deviceKeys = await shallowWithCache(cache, databaseUrl, base, found.clientsPath, fetchImpl);
+        }
+        const smsChild = ['Sms', 'SMS', 'sms', 'user_sms'].find(node => present.has(node));
+        if (smsChild) {
+            found.smsPath = `${allUserKey}/${smsChild}`;
+            found.smsDeviceKeys = await shallowWithCache(cache, databaseUrl, base, found.smsPath, fetchImpl);
+        }
+        if (present.has('bot_users')) found.botUsersPath = `${allUserKey}/bot_users`;
+    }
+
+    if (!found.clientsPath) {
+        const direct = keys.filter(key => CLIENT_ROOT_RE.test(key) || CLIENT_ROOT_HINT_RE.test(key));
+        for (const candidate of direct) {
+            const childKeys = await shallowWithCache(cache, databaseUrl, base, candidate, fetchImpl);
+            if (childKeys && childKeys.length > 0) {
+                found.clientsPath = candidate;
+                found.deviceKeys = childKeys;
+                break;
+            }
+        }
+    }
+
+    if (!found.clientsPath) return null;      // a base without devices is not a base
+
+    if (!found.smsPath) {
+        const direct = keys.filter(key => SMS_ROOT_RE.test(key));
+        for (const candidate of direct) {
+            const childKeys = await shallowWithCache(cache, databaseUrl, base, candidate, fetchImpl);
+            if (childKeys && childKeys.length > 0) {
+                found.smsPath = candidate;
+                found.smsDeviceKeys = childKeys;
+                break;
+            }
+        }
+    }
+
+    if (!found.botUsersPath) {
+        found.botUsersPath = keys.find(key => /^(bot_users|bots|sms_forward)$/i.test(key)) || null;
+    }
+    if (!found.pinsPath) {
+        found.pinsPath = keys.find(key => /^(pins|guard|licenses)$/i.test(key)) || null;
+    }
+
+    return found;
+}
+
 export function describeLayout(layout) {
     if (!layout) return 'unresolved';
     const parts = [];
     if (layout.schemaId) parts.push(`S${layout.schemaId}`);
     if (layout.base) parts.push(`base /${layout.base}`);
+    if (layout.nestedBase) parts.push('nested');
     parts.push(`clients:${layout.clientsPath || '—'}`);
     parts.push(`sms:${layout.smsPath || '—'}`);
     return parts.join(' · ');
@@ -230,6 +356,9 @@ const CLIENT_CHILD_PREFERENCE = ['Info', 'DeviceInfo', 'deviceInfo', 'device_inf
 const CLIENT_ROOT_RE = /^(clients?|devices?|user_?data|userdata|users?|user_?list|profiles?|device_?infos?|device_?profiles?|customers?|records?)$/i;
 const CLIENT_ROOT_HINT_RE = /(client|device|user|profile|inventory|record|account)/i;
 const SMS_ROOT_RE = /^(messages|sms|user_sms|inbox|logs)$/i;
+// Roots that contain the word "user"/"device" but never hold device records.
+// Without this `bot_users` / `device_commands` win the fuzzy client hint.
+const NON_CLIENT_ROOTS_RE = /^(bot_users|bots|sms_forward|pins|guard|licenses|logs|settings|config|queue|commands?|device_commands|links|outbox|inbox|smsqueue|status|online)$/i;
 
 // ─── LAYOUT RESOLUTION ───
 // Resolves the real node paths for one database. `hint` comes from
@@ -282,9 +411,10 @@ export async function detectDatabaseLayout({ databaseUrl, db, hint = null, fetch
                 if (present.has('bot_users')) layout.botUsersPath = `${rootKey}/bot_users`;
                 continue;
             }
+            if (SMS_ROOT_RE.test(rootKey)) smsCandidates.push(rootKey);
+            if (NON_CLIENT_ROOTS_RE.test(rootKey)) continue;
             if (CLIENT_ROOT_RE.test(rootKey)) clientCandidates.push(rootKey);
             else if (CLIENT_ROOT_HINT_RE.test(rootKey)) clientCandidates.push(rootKey);
-            if (SMS_ROOT_RE.test(rootKey)) smsCandidates.push(rootKey);
         }
 
         // A schema hint only re-orders the candidates; it never excludes real data.
@@ -328,7 +458,50 @@ export async function detectDatabaseLayout({ databaseUrl, db, hint = null, fetch
             }
         }
 
-        if (!layout.botUsersPath) {
+        // ── NESTED BASE ROOTS (cscN family) ──
+        // Nothing usable at the root: the data probably lives one level down,
+        // e.g. /csc5/All_User/Info or /9876543210/All_User/Info.
+        if (!layout.clientsPath) {
+            for (const base of nestedBaseCandidates(rootKeys)) {
+                const nested = await discoverUnderBase(cache, databaseUrl, base, fetchImpl);
+                if (!nested) continue;
+
+                layout.base = base;
+                layout.clientsPath = nested.clientsPath;
+                layout.deviceKeys = nested.deviceKeys || null;
+                if (nested.allUsersPath) {
+                    // The cscN convention is <All_User>/Sms. Keep it even when the
+                    // node is still empty — SMS listeners are lazy, so it is free.
+                    layout.smsPath = nested.smsPath || `${nested.allUsersPath}/Sms`;
+                    layout.smsDeviceKeys = nested.smsDeviceKeys || null;
+                } else if (layout.smsPath) {
+                    // SMS really does live at the true root (next to /cscN) — pin
+                    // it absolute so `layout.base` cannot move it.
+                    layout.smsPath = `/${layout.smsPath}`;
+                }
+                if (nested.botUsersPath) layout.botUsersPath = nested.botUsersPath;
+                if (nested.pinsPath) layout.pinsPath = nested.pinsPath;
+                layout.schemaId = layout.schemaId || 11;
+                layout.nestedBase = true;
+                layout.source = 'rest+nested';
+                break;
+            }
+
+            // `bot_users` / `pins` usually stay at the true root even when the
+            // devices live under /csc5 — leading slash = absolute (no base).
+            if (layout.nestedBase) {
+                if (!layout.botUsersPath) {
+                    const rootBots = rootKeys.find(key => /^(bot_users|bots|sms_forward)$/i.test(key));
+                    if (rootBots) layout.botUsersPath = `/${rootBots}`;
+                }
+                if (!layout.pinsPath) {
+                    const rootPins = rootKeys.find(key => /^(pins|guard|licenses)$/i.test(key));
+                    if (rootPins) layout.pinsPath = `/${rootPins}`;
+                }
+            }
+        }
+
+        if (!layout.nestedBase && !layout.botUsersPath) {
             layout.botUsersPath = rootKeys.find(key => /^(bot_users|bots|sms_forward)$/i.test(key)) || null;
         }
         if (!layout.botUsersPath) {
@@ -338,8 +511,10 @@ export async function detectDatabaseLayout({ databaseUrl, db, hint = null, fetch
                 if (keys && keys.length > 0) { layout.botUsersPath = candidate; break; }
             }
         }
-        layout.pinsPath = rootKeys.find(key => /^(pins|guard|licenses)$/i.test(key)) || null;
-        layout.source = 'rest';
+        if (!layout.pinsPath) {
+            layout.pinsPath = rootKeys.find(key => /^(pins|guard|licenses)$/i.test(key)) || null;
+        }
+        if (!layout.nestedBase) layout.source = 'rest';
     }
 
     // ── SDK fallback (REST blocked / offline / rules deny .json reads) ──
@@ -390,16 +565,25 @@ export async function detectDatabaseLayout({ databaseUrl, db, hint = null, fetch
     return layout;
 }
 
+// A path starting with `/` is absolute: it ignores `layout.base`. That is how a
+// nested layout reaches a root-level node (`/bot_users` next to `/csc5/...`).
+export function resolveLayoutPath(layout, path) {
+    const raw = String(path == null ? '' : path);
+    if (raw.trim().startsWith('/')) return trimPath(raw);
+    return joinPath(layout ? layout.base : '', raw);
+}
+
 export function fullNodePath(layout, logicalNode) {
     if (!layout) return logicalNode;
-    const base = trimPath(layout.base);
     const map = {
         clients: layout.clientsPath,
         sms: layout.smsPath,
         bot_users: layout.botUsersPath,
-        pins: layout.pinsPath
+        pins: layout.pinsPath,
+        sim: layout.simPath
     };
-    return joinPath(base, map[logicalNode] || logicalNode);
+    const path = map[logicalNode] || logicalNode;
+    return resolveLayoutPath(layout, path);
 }
 
 // ════════════════════════════════════════════════════════════
@@ -515,11 +699,38 @@ function toBoolean(value) {
     return false;
 }
 
+// SimINFO stores each slot as one human string on the cscN family:
+//   sim1: "9876543210 - Airtel"   sim2: "9876543211 -Jio"   sim3: "9876543212"
+// Split it into a phone number and a carrier instead of showing the raw label.
+const PHONE_LIKE_RE = /^\+?[\d(][\d\s().-]{4,19}$/;
+
+export function parseSimLabel(value) {
+    const text = String(value == null ? '' : value).trim();
+    if (!text || text === '-' || text === '—' || /^unknown$/i.test(text)) return { phone: '', carrier: '' };
+
+    const parts = text.split(/\s*[-–—|]\s*|\s{2,}/).map(part => part.trim()).filter(Boolean);
+    if (parts.length === 0) return { phone: '', carrier: '' };
+
+    const isPhone = part => PHONE_LIKE_RE.test(part) && part.replace(/\D/g, '').length >= 6;
+
+    if (parts.length === 1) {
+        const only = parts[0];
+        return isPhone(only) ? { phone: only, carrier: '' } : { phone: '', carrier: only };
+    }
+
+    const phoneIndex = parts.findIndex(isPhone);
+    if (phoneIndex === -1) return { phone: '', carrier: parts.join(' | ') };
+
+    const carrier = parts.filter((part, index) => index !== phoneIndex).join(' ').trim();
+    return { phone: parts[phoneIndex], carrier };
+}
+
 function collectPhones(source, into) {
     if (!source || typeof source !== 'object') return;
     const direct = [
         'mobNo', 'mobile', 'mobileNumber', 'phoneNumber', 'phone', 'number', 'simNumber',
-        'Sim1', 'Sim2', 'sim1', 'sim2', 'sim1Number', 'sim2Number', 'simOne', 'simTwo',
+        'Sim1', 'Sim2', 'Sim3', 'Sim4', 'sim1', 'sim2', 'sim3', 'sim4',
+        'sim1Number', 'sim2Number', 'simOne', 'simTwo',
         'msisdn', 'primaryNumber', 'secondaryNumber'
     ];
     direct.forEach(key => {
@@ -528,7 +739,11 @@ function collectPhones(source, into) {
         if (typeof value === 'object') return;
         const text = String(value).trim();
         if (!text || /^unknown$/i.test(text)) return;
-        if (!into.includes(text)) into.push(text);
+        // "9876543210 - Airtel" → keep only the number.
+        const parsed = /[-–—|]/.test(text) || /^sim\d$/i.test(key) ? parseSimLabel(text) : null;
+        const phone = parsed ? parsed.phone : text;
+        if (!phone) return;
+        if (!into.includes(phone)) into.push(phone);
     });
 
     const sims = source.sims || source.Sims || source.simDetails || source.simInfo || source.SimInfo;
@@ -557,6 +772,12 @@ function collectCarriers(source) {
         if (!carriers.includes(text)) carriers.push(text);
     };
     ['service_provider', 'serviceProvider', 'carrier', 'carrierName', 'operator', 'simOperator', 'network', 'Network'].forEach(key => push(source[key]));
+    // cscN keeps carriers inside the "number - carrier" slot strings.
+    ['Sim1', 'Sim2', 'Sim3', 'Sim4', 'sim1', 'sim2', 'sim3', 'sim4'].forEach(key => {
+        const value = source[key];
+        if (value === undefined || value === null || typeof value === 'object') return;
+        push(parseSimLabel(value).carrier);
+    });
     const sims = source.sims || source.Sims || source.simDetails || source.simInfo || source.SimInfo;
     if (Array.isArray(sims)) sims.forEach(sim => sim && typeof sim === 'object' && push(sim.carrierName || sim.carrier || sim.operator));
     else if (sims && typeof sims === 'object') Object.values(sims).forEach(sim => sim && typeof sim === 'object' && push(sim.carrierName || sim.carrier || sim.operator));
@@ -606,7 +827,7 @@ export function normalizeDeviceRecord(record, sidecar = null) {
         status: presence.online,
         _onlineSource: presence.source,
         _onlineAgeMs: presence.ageMs,
-        modelName: pickString(merged, ['modelName', 'model', 'deviceModel', 'deviceName', 'device_name', 'buildModel', 'Model']) || 'Unknown Device',
+        modelName: pickString(merged, ['modelName', 'model', 'deviceModel', 'deviceName', 'device_name', 'buildModel', 'Model', 'Name']) || 'Unknown Device',
         battery: batteryValue === undefined ? '0' : String(batteryValue).replace('%', '').trim() || '0',
         storage: pickString(merged, ['storage', 'Storage', 'availableStorage', 'totalStorage', 'storageLeft']) || '—',
         androidV: pick(merged, ['androidV', 'androidVersion', 'android_version', 'apiLevel', 'AndroidVersion']) || '',
@@ -651,8 +872,8 @@ function firstExisting(entry, keys) {
 export function normalizeSmsEntry(entry) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
 
-    const sender = firstExisting(entry, ['sender', 'from', 'address', 'originatingAddress', 'number', 'Sender', 'From']);
-    const message = firstExisting(entry, ['message', 'body', 'text', 'msg', 'smsBody', 'content', 'Message', 'Body']);
+    const sender = firstExisting(entry, ['sender', 'from', 'address', 'originatingAddress', 'number', 'Sender', 'From', 'ph', 'phone', 'msisdn']);
+    const message = firstExisting(entry, ['message', 'body', 'text', 'msg', 'smsBody', 'content', 'Message', 'Body', 'msgBody']);
     const dateTime = firstExisting(entry, ['dateTime', 'datetime', 'receivedDate', 'recivedDate', 'date', 'time', 'timestamp', 'ts', 'sentAt', 'Date']);
     const type = firstExisting(entry, ['type', 'direction', 'smsType', 'Type']);
 
